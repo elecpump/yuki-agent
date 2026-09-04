@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from pathlib import Path
 
 from yuki.logger import get_logger
 from yuki.memory.embedding import MemoryEmbeddingIndexer
+from yuki.memory.identity import normalize_canonical_key, normalize_surface
 from yuki.memory.store import StorageBackend
 
 logger = get_logger("yuki.memory.manager")
@@ -36,6 +38,7 @@ class MemoryManager:
         self._vector_candidates = vector_candidates
         self._superseded_retention_days = max(0, int(superseded_retention_days))
         self._tombstone_retention_days = max(0, int(tombstone_retention_days))
+        self._write_lock = threading.Lock()
 
     @property
     def db_path(self) -> Path | None:
@@ -51,11 +54,25 @@ class MemoryManager:
         source: str = "cli",
         metadata: dict | None = None,
     ) -> int:
-        memory_id = self._store.create(
-            memory_type, content,
-            confidence=confidence, sensitivity=sensitivity,
-            source=source, metadata=metadata,
-        )
+        prepared_metadata = dict(metadata or {})
+        with self._write_lock:
+            if memory_type == "preference":
+                canonical_key = str(prepared_metadata.get("canonical_key") or content).strip()
+                prepared_metadata.setdefault("canonical_key", canonical_key)
+                prepared_metadata["canonical_key_norm"] = normalize_canonical_key(canonical_key)
+                content_norm = normalize_surface(content)
+                for existing in self._store.list(memory_type="preference"):
+                    same_sensitivity = int(existing.get("sensitivity", 0)) == sensitivity
+                    if (
+                        same_sensitivity
+                        and normalize_surface(str(existing.get("content", ""))) == content_norm
+                    ):
+                        return int(existing["id"])
+            memory_id = self._store.create(
+                memory_type, content,
+                confidence=confidence, sensitivity=sensitivity,
+                source=source, metadata=prepared_metadata,
+            )
         if self._vector_enabled and self._embedding_indexer is not None:
             memory = self._store.get(memory_id)
             if memory is not None:

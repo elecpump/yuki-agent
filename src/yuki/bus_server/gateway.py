@@ -2,6 +2,7 @@ import asyncio
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
@@ -60,17 +61,29 @@ class HistoryControlError(RuntimeError):
 
 
 class ChatTaskStore:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        retention_s: float = 300.0,
+        max_entries: int = 4096,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._tasks: dict[str, dict] = {}
+        self._terminal_at: dict[str, float] = {}
         self._lock = threading.Lock()
+        self._retention_s = max(0.0, float(retention_s))
+        self._max_entries = max(1, int(max_entries))
+        self._clock = clock
 
     def create(self) -> str:
         task_id = uuid.uuid4().hex
         with self._lock:
+            now = self._clock()
+            self._prune_locked(now, reserve=1)
             self._tasks[task_id] = {
                 "task_id": task_id,
                 "status": "pending",
-                "created_at": time.time(),
+                "created_at": now,
                 "result": None,
                 "error": "",
             }
@@ -83,6 +96,7 @@ class ChatTaskStore:
                 return None
             task["status"] = "completed"
             task["result"] = dict(result)
+            self._terminal_at[task_id] = self._clock()
             return dict(task)
 
     def fail(self, task_id: str, error: str) -> dict | None:
@@ -92,6 +106,7 @@ class ChatTaskStore:
                 return None
             task["status"] = "failed"
             task["error"] = error
+            self._terminal_at[task_id] = self._clock()
             return dict(task)
 
     def cancel_requested(self, task_id: str) -> dict | None:
@@ -105,8 +120,31 @@ class ChatTaskStore:
 
     def get(self, task_id: str) -> dict | None:
         with self._lock:
+            self._prune_locked(self._clock())
             task = self._tasks.get(task_id)
             return dict(task) if task is not None else None
+
+    def _prune_locked(self, now: float, *, reserve: int = 0) -> None:
+        expired = [
+            task_id
+            for task_id, terminal_at in self._terminal_at.items()
+            if now - terminal_at >= self._retention_s
+        ]
+        for task_id in expired:
+            self._tasks.pop(task_id, None)
+            self._terminal_at.pop(task_id, None)
+        while len(self._tasks) + reserve > self._max_entries:
+            terminal = [task_id for task_id in self._tasks if task_id in self._terminal_at]
+            candidates = terminal or list(self._tasks)
+            oldest = min(
+                candidates,
+                key=lambda task_id: self._terminal_at.get(
+                    task_id,
+                    float(self._tasks[task_id]["created_at"]),
+                ),
+            )
+            self._tasks.pop(oldest, None)
+            self._terminal_at.pop(oldest, None)
 
 
 class ConnectionManager:
@@ -197,7 +235,10 @@ class GatewayRuntime:
         self.wire_bus = wire_bus
         self.hub = hub
         self.local_model_control = local_model_control
-        self.tasks = ChatTaskStore()
+        self.tasks = ChatTaskStore(
+            retention_s=config.gateway.chat_task_retention_s,
+            max_entries=config.gateway.chat_task_max_entries,
+        )
         self._heartbeats: dict[str, dict] = {}
         self._foreground: dict = {}
         self._text_extract: dict = {}

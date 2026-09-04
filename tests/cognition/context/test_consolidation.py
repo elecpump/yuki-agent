@@ -135,6 +135,36 @@ def test_scenario_candidate_is_applied_atomically_with_history_and_outbox(tmp_pa
     memory.close()
 
 
+def test_sediment_add_reuses_equivalent_realtime_preference(tmp_path):
+    _path, memory, thread, store = _stores(tmp_path)
+    manager = MemoryManager(memory)
+    # Simulate a realtime preference written before canonical metadata was introduced.
+    realtime_id = memory.create("preference", "用户喜欢喝茶", confidence=0.95, source="user")
+    _close_episode(thread, "我喜欢喝茶", at=100.0)
+    job = store.claim(at=121.0)
+    candidate = _candidate(
+        job,
+        {
+            "draft_key": "tea",
+            "proposed_op": "add",
+            "memory_type": "preference",
+            "canonical_key": "饮料偏好",
+            "content": "用户喜欢喝茶",
+            "confidence": 0.95,
+            "sensitivity": 0,
+            "evidence": [{"turn_id": job.turns[0]["id"], "quote": "喜欢喝茶"}],
+            "metadata": {},
+        },
+    )
+
+    store.complete(job, [candidate])
+
+    assert [item["id"] for item in manager.list(memory_type="preference")] == [realtime_id]
+    store.close()
+    thread.close()
+    manager.close()
+
+
 def test_consolidation_strips_reserved_provenance_at_persistence_boundary(tmp_path):
     path, memory, thread, store = _stores(tmp_path)
     _close_episode(thread, "今天去了西湖", at=100.0)

@@ -1,28 +1,18 @@
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
 from yuki.cognition.l2.client import CloudClient
+from yuki.memory.identity import normalize_canonical_key, normalize_surface
 from yuki.memory.provenance import without_reserved_provenance
 
 MemoryOperation = Literal["add", "update", "delete"]
 CandidateMemoryType = Literal["preference", "personal", "scenario"]
 
 SEDIMENTER_PROMPT_VERSION = "sediment-v1"
-_KEY_STOPWORDS = (
-    "用户的",
-    "用户",
-    "相关",
-    "个人",
-    "游戏偏好",
-    "偏好",
-    "信息",
-    "事实",
-)
 
 
 class CandidateValidationError(ValueError):
@@ -52,24 +42,6 @@ class MemoryCandidate:
 
     def as_dict(self) -> dict:
         return asdict(self)
-
-
-def normalize_surface(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value or "").casefold()
-    return "".join(
-        char
-        for char in normalized
-        if not char.isspace() and not unicodedata.category(char).startswith("P")
-    )
-
-
-def normalize_canonical_key(value: str, aliases: dict[str, str] | None = None) -> str:
-    normalized = normalize_surface(value)
-    for stopword in _KEY_STOPWORDS:
-        normalized = normalized.replace(normalize_surface(stopword), "")
-    if aliases:
-        normalized = aliases.get(normalized, normalized)
-    return normalized
 
 
 def validate_candidates(

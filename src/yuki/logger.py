@@ -123,3 +123,8 @@ def bind_trace_id(trace_id: str) -> None:
 
 def unbind_trace_id() -> None:
     structlog.contextvars.unbind_contextvars("trace_id")
+
+
+def current_trace_id() -> str | None:
+    value = structlog.contextvars.get_contextvars().get("trace_id")
+    return str(value) if value else None

@@ -22,7 +22,7 @@ class FakeRemoteBus:
         self.services[service] = handler
 
     def publish(self, topic, payload, *, trace_id=None):
-        self.events.append((topic, payload))
+        self.events.append((topic, payload, trace_id))
 
     def request(self, service, payload, timeout_ms=2000):
         self.requests.append((service, payload, timeout_ms))
@@ -67,7 +67,26 @@ def test_bridge_proxies_services_and_mirrors_events():
         deadline = time.monotonic() + 1.0
         while not remote.events and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert remote.events == [("event/test", {"ok": True})]
+        assert remote.events == [("event/test", {"ok": True}, None)]
+    finally:
+        bridge.close()
+        local.close()
+
+
+def test_bridge_preserves_trace_id_and_proxies_services_registered_after_start():
+    local = LocalRuntimeBus()
+    remote = FakeRemoteBus()
+    bridge = BusCompatibilityBridge(local, remote, mirror_topic_prefixes=["event/"])
+    bridge.start()
+    try:
+        local.respond("late", lambda payload: {"value": payload["value"]})
+        assert remote.services["late"]({"value": 3}) == {"value": 3}
+
+        local.publish("event/test", {"ok": True}, trace_id="trace-bridge")
+        deadline = time.monotonic() + 1.0
+        while not remote.events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert remote.events == [("event/test", {"ok": True}, "trace-bridge")]
     finally:
         bridge.close()
         local.close()

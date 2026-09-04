@@ -2,6 +2,7 @@ import threading
 import time
 
 import pytest
+import structlog
 
 from yuki.bus import BusError, BusTimeoutError
 from yuki.runtime_bus import LocalRuntimeBus, LocalServiceCycleError, LocalServiceError
@@ -84,6 +85,45 @@ def test_pause_drops_events_until_resume():
         while not received and time.monotonic() < deadline:
             time.sleep(0.01)
         assert received == [{"n": 2}]
+    finally:
+        bus.close()
+
+
+def test_local_subscriber_sees_publisher_trace_id():
+    bus = LocalRuntimeBus()
+    seen = []
+    try:
+        bus.subscribe(
+            "event/",
+            lambda topic, payload: seen.append(
+                structlog.contextvars.get_contextvars().get("trace_id")
+            ),
+        )
+        bus.publish("event/x", {"n": 1}, trace_id="trace-local")
+        deadline = time.monotonic() + 1.0
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert seen == ["trace-local"]
+    finally:
+        bus.close()
+
+
+def test_local_publish_inherits_current_handler_trace_id():
+    bus = LocalRuntimeBus()
+    seen = []
+    try:
+        bus.subscribe("event/source", lambda topic, payload: bus.publish("event/derived", payload))
+        bus.subscribe(
+            "event/derived",
+            lambda topic, payload: seen.append(
+                structlog.contextvars.get_contextvars().get("trace_id")
+            ),
+        )
+        bus.publish("event/source", {"n": 1}, trace_id="trace-inherited")
+        deadline = time.monotonic() + 1.0
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert seen == ["trace-inherited"]
     finally:
         bus.close()
 

@@ -688,3 +688,20 @@ def test_chat_task_store_missing_ids_are_safe():
 
     assert store.complete("missing", {"text": "x"}) is None
     assert store.fail("missing", "boom") is None
+
+
+def test_chat_task_store_expires_terminal_tasks_and_enforces_capacity():
+    now = [100.0]
+    store = ChatTaskStore(retention_s=5.0, max_entries=2, clock=lambda: now[0])
+
+    first = store.create()
+    store.complete(first, {"text": "done"})
+    now[0] = 106.0
+    second = store.create()
+
+    assert store.get(first) is None
+    third = store.create()
+    fourth = store.create()
+    assert store.get(second) is None
+    assert store.get(third) is not None
+    assert store.get(fourth) is not None

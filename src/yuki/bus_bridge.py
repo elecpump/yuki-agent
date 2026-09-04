@@ -7,11 +7,10 @@ from typing import Any
 
 import numpy as np
 
+from yuki.logger import current_trace_id
 from yuki.runtime_bus import (
-    EventHandler,
     LocalRuntimeBus,
     RuntimeBusProtocol,
-    ServiceHandler,
 )
 from yuki.topics import Topics
 
@@ -71,13 +70,14 @@ class BusCompatibilityBridge:
         self._remote = remote_bus
         self._prefixes = list(mirror_topic_prefixes or [])
         self._codec = codec or WireCodec()
-        self._queue: queue.Queue[tuple[str, Any] | None] = queue.Queue(
+        self._queue: queue.Queue[tuple[str, Any, str | None] | None] = queue.Queue(
             maxsize=max(1, mirror_queue_size)
         )
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._dropped_count = 0
         self._lock = threading.Lock()
+        self._unwatch_services = None
 
     @property
     def dropped_count(self) -> int:
@@ -87,17 +87,7 @@ class BusCompatibilityBridge:
     def start(self) -> None:
         if self._thread is not None:
             return
-        for service in self._local.service_names():
-            self._remote.respond(
-                service,
-                lambda payload, service=service: self._codec.encode_service_response(
-                    service,
-                    self._local.request(
-                        service,
-                        self._codec.decode_service_request(service, payload),
-                    ),
-                ),
-            )
+        self._unwatch_services = self._local.watch_services(self._proxy_service)
         for prefix in self._prefixes:
             self._local.subscribe(prefix, self._enqueue_event)
         self._stop.clear()
@@ -116,6 +106,9 @@ class BusCompatibilityBridge:
         }
 
     def close(self) -> None:
+        if self._unwatch_services is not None:
+            self._unwatch_services()
+            self._unwatch_services = None
         self._stop.set()
         try:
             self._queue.put_nowait(None)
@@ -127,7 +120,7 @@ class BusCompatibilityBridge:
 
     def _enqueue_event(self, topic: str, payload: Any) -> None:
         try:
-            self._queue.put_nowait((topic, payload))
+            self._queue.put_nowait((topic, payload, current_trace_id()))
         except queue.Full:
             with self._lock:
                 self._dropped_count += 1
@@ -137,9 +130,25 @@ class BusCompatibilityBridge:
             item = self._queue.get()
             if item is None:
                 return
-            topic, payload = item
+            topic, payload, trace_id = item
             try:
-                self._remote.publish(topic, self._codec.encode_event(topic, payload))
+                self._remote.publish(
+                    topic,
+                    self._codec.encode_event(topic, payload),
+                    trace_id=trace_id,
+                )
             except Exception:
                 with self._lock:
                     self._dropped_count += 1
+
+    def _proxy_service(self, service: str) -> None:
+        self._remote.respond(
+            service,
+            lambda payload, service=service: self._codec.encode_service_response(
+                service,
+                self._local.request(
+                    service,
+                    self._codec.decode_service_request(service, payload),
+                ),
+            ),
+        )

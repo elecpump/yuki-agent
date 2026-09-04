@@ -4,15 +4,29 @@ import numpy as np
 import pytest
 
 from yuki.memory.embedding import (
-    decode_vector,
     EmbeddingProviderRegistry,
     HashingEmbeddingProvider,
     MemoryEmbeddingIndexer,
     build_embedding_indexer,
+    decode_vector,
 )
 from yuki.memory.manager import MemoryManager
 from yuki.memory.store import MemoryStore
 from yuki.model_cache import ModelCacheManager
+
+
+def test_preference_write_is_idempotent_for_equivalent_content(tmp_path):
+    manager = MemoryManager(MemoryStore(tmp_path / "mem.db"))
+    try:
+        first = manager.write("preference", "用户喜欢喝茶", source="user")
+        second = manager.write("preference", " 用户喜欢喝茶。 ", source="user")
+
+        assert second == first
+        assert len(manager.list(memory_type="preference")) == 1
+        memory = manager.admin_get(first)
+        assert memory["metadata"]["canonical_key_norm"] == "喜欢喝茶"
+    finally:
+        manager.close()
 
 
 @pytest.fixture()

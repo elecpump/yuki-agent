@@ -9,8 +9,9 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from yuki.cognition.context.sediment import MemoryCandidate, normalize_surface
+from yuki.cognition.context.sediment import MemoryCandidate
 from yuki.logger import get_logger
+from yuki.memory.identity import normalize_canonical_key, normalize_surface
 from yuki.memory.provenance import AUTOMATIC_STRENGTHENER, without_reserved_provenance
 
 logger = get_logger("yuki.cognition.context.consolidation")
@@ -354,8 +355,7 @@ class ConsolidationStore:
             (memory_type,),
         ).fetchall()
         for row in rows:
-            metadata = self._metadata(row["metadata"])
-            norm = str(metadata.get("canonical_key_norm", ""))
+            norm = self._memory_norm(row)
             if norm:
                 identities.setdefault(norm, []).append(normalize_surface(str(row["content"])))
         return identities
@@ -666,7 +666,8 @@ class ConsolidationStore:
         return row
 
     def _memory_norm(self, memory: sqlite3.Row) -> str:
-        return str(self._metadata(memory["metadata"]).get("canonical_key_norm", ""))
+        stored = str(self._metadata(memory["metadata"]).get("canonical_key_norm", ""))
+        return stored or normalize_canonical_key(str(memory["content"]))
 
     @staticmethod
     def _same_content(left: str, right: str) -> bool:
