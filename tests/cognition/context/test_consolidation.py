@@ -9,7 +9,7 @@ from yuki.cognition.context.consolidation import (
     ConsolidationStore,
     EvolutionPolicy,
 )
-from yuki.cognition.context.sediment import validate_candidates
+from yuki.cognition.context.sediment import Sedimenter, validate_candidates
 from yuki.cognition.context.store import ThreadTurnStore
 from yuki.memory.manager import MemoryManager
 from yuki.memory.provenance import AUTOMATIC_STRENGTHENER
@@ -95,6 +95,45 @@ def test_claim_uses_episode_topic_to_retrieve_related_active_memories(tmp_path):
     store.close()
     thread.close()
     memory.close()
+
+
+def test_episode_cloud_request_filters_related_memories_before_sql_fallback_limit(tmp_path):
+    _, memory, thread, store = _stores(tmp_path)
+    try:
+        public_id = memory.create("preference", "公开探针", metadata={"probe": "internal"})
+        memory.create("preference", "私密探针", sensitivity=1)
+        memory.create("preference", "高敏探针", sensitivity=2)
+        _close_episode(thread, "我不再喜欢茶了", at=100.0)
+        job = store.claim(at=121.0, related_limit=1)
+        assert job is not None
+
+        requests = []
+
+        class FakeCloud:
+            def chat(self, messages, **_kwargs):
+                requests.append(json.loads(messages[-1]["content"].splitlines()[1]))
+                candidate = {
+                    "draft_key": "tea",
+                    "proposed_op": "delete",
+                    "memory_type": "preference",
+                    "canonical_key": "茶",
+                    "content": "不再喜欢茶",
+                    "evidence": [{"turn_id": job.turns[0]["id"], "quote": "不再喜欢茶"}],
+                    "target_id": public_id,
+                    "target_revision": 1,
+                }
+                content = json.dumps({"candidates": [candidate]})
+                return {"choices": [{"message": {"content": content}}]}
+
+        candidates = Sedimenter(FakeCloud()).consolidate(job.turns, job.related)
+        assert [candidate.target_id for candidate in candidates] == [public_id]
+        assert requests[0]["related_active_memories"] == [
+            {"id": public_id, "memory_type": "preference", "content": "公开探针", "revision": 1}
+        ]
+    finally:
+        store.close()
+        thread.close()
+        memory.close()
 
 
 def test_scenario_candidate_is_applied_atomically_with_history_and_outbox(tmp_path):

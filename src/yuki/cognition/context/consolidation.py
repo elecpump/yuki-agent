@@ -12,6 +12,7 @@ from pathlib import Path
 from yuki.cognition.context.sediment import MemoryCandidate
 from yuki.logger import get_logger
 from yuki.memory.identity import normalize_canonical_key, normalize_surface
+from yuki.memory.privacy import MemoryPrivacyPolicy, MemoryPurpose
 from yuki.memory.provenance import AUTOMATIC_STRENGTHENER, without_reserved_provenance
 
 logger = get_logger("yuki.cognition.context.consolidation")
@@ -111,6 +112,7 @@ class ConsolidationStore:
     ) -> ConsolidationJob | None:
         now = time.time() if at is None else float(at)
         lease_until = now + max(0.01, float(lease_s))
+        related_limit = max(0, int(related_limit))
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -165,11 +167,11 @@ class ConsolidationStore:
                     for item in self._conn.execute(
                         """
                         SELECT * FROM memories
-                        WHERE state = 'active'
+                        WHERE state = 'active' AND sensitivity = 0
                         ORDER BY strengthened DESC, updated_at DESC, id DESC
                         LIMIT ?
                         """,
-                        (max(0, int(related_limit)),),
+                        (related_limit,),
                     ).fetchall()
                 ]
                 self._conn.commit()
@@ -179,11 +181,14 @@ class ConsolidationStore:
         related = fallback_related
         if self._related_provider is not None:
             try:
-                provided = self._related_provider(turns, max(0, int(related_limit)))
+                provided = self._related_provider(turns, related_limit)
+                privacy = MemoryPrivacyPolicy()
                 related = [
                     item
                     for item in provided
-                    if item is not None and item.get("state", "active") == "active"
+                    if item is not None
+                    and item.get("state", "active") == "active"
+                    and privacy.allows(item, MemoryPurpose.CLOUD_MODEL_CONTEXT)
                 ][:related_limit]
             except Exception:
                 logger.warning("related memory retrieval failed", exc_info=True)

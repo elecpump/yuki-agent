@@ -7,6 +7,7 @@ from typing import Literal
 
 from yuki.cognition.l2.client import CloudClient
 from yuki.memory.identity import normalize_canonical_key, normalize_surface
+from yuki.memory.privacy import MemoryPrivacyPolicy, MemoryPurpose
 from yuki.memory.provenance import without_reserved_provenance
 
 MemoryOperation = Literal["add", "update", "delete"]
@@ -196,8 +197,18 @@ class Sedimenter:
         self.prompt_version = SEDIMENTER_PROMPT_VERSION
 
     def consolidate(self, turns: list[dict], related: list[dict]) -> list[MemoryCandidate]:
+        visible = MemoryPrivacyPolicy().filter(related, MemoryPurpose.CLOUD_MODEL_CONTEXT)
+        related_for_model = [
+            {
+                "id": memory["id"],
+                "memory_type": memory["memory_type"],
+                "content": memory["content"],
+                "revision": memory.get("revision", 0),
+            }
+            for memory in visible
+        ]
         payload = json.dumps(
-            {"turns": turns, "related_active_memories": related},
+            {"turns": turns, "related_active_memories": related_for_model},
             ensure_ascii=False,
         )
         system = (
@@ -228,7 +239,7 @@ class Sedimenter:
         return validate_candidates(
             candidates,
             turns=turns,
-            related=related,
+            related=related_for_model,
             validate_candidate=self.validate_candidate,
         )
 
