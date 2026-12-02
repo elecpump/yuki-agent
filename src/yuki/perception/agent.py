@@ -10,6 +10,8 @@ from yuki.perception.wake_word import WakeWordDetector
 from yuki.process import ProcessAgent
 from yuki.topics import Topics
 
+DESKTOP_APP_NAME = "yuki-desktop"
+
 
 class PerceptionAgent(ProcessAgent):
     name = "perception"
@@ -32,23 +34,26 @@ class PerceptionAgent(ProcessAgent):
         idle = ScrollIdleDetector(idle_ms=300)
         strategy = self._strategy or FrameStrategy(idle=idle, require_idle=True)
         observation = StableContentObservation(self.bus, dwell_s=self.config.perception.dwell_s)
+        probe = ForegroundProbe()
 
         gate_hwnd = 0
         capture = self._capture
         if capture is None:
             hwnd = self._foreground_hwnd
             if hwnd is None:
-                try:
-                    import win32gui
-                    hwnd = win32gui.GetForegroundWindow()
-                except Exception:
-                    hwnd = 0
+                foreground = probe.probe() or {}
+                hwnd = (
+                    0 if foreground.get("app") == DESKTOP_APP_NAME else foreground.get("hwnd", 0)
+                )
             gate_hwnd = hwnd
             capture = WgcCapture(hwnd or 0)
         elif isinstance(capture, WgcCapture):
             gate_hwnd = capture.window_hwnd
 
         def on_focus_changed(payload: dict) -> None:
+            # Keep the external capture target while composing a desktop analysis request.
+            if payload.get("app") == DESKTOP_APP_NAME:
+                return
             hwnd = payload.get("hwnd")
             if hwnd is not None and hasattr(capture, "update_window"):
                 capture.update_window(hwnd)
@@ -59,7 +64,7 @@ class PerceptionAgent(ProcessAgent):
             observation.on_focus_changed(payload)
 
         monitor = self._monitor or SystemMonitor(
-            ForegroundProbe(),
+            probe,
             on_change=on_focus_changed,
         )
         audio = self._audio or AudioCapture(self.bus)

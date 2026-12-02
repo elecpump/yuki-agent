@@ -8,6 +8,7 @@ from yuki.cognition.context.sediment import Sedimenter
 from yuki.cognition.context.snapshot import ContextProjector
 from yuki.cognition.context.store import ThreadTurnStore
 from yuki.cognition.context.working import WorkingContext
+from yuki.cognition.l2.view import CloudViewBuilder
 from yuki.memory.store import MemoryStore
 
 
@@ -65,9 +66,47 @@ def test_maintenance_tick_summarizes_one_closed_segment(tmp_path):
 
     assert scheduler.tick() is True
 
-    snapshot = ContextProjector().build(context)
+    snapshot = ContextProjector(max_turns=0).build(context)
     assert snapshot.summaries == ("用户提出第一问并得到回答。",)
     assert "第一问" in client.calls[0][0][-1]["content"]
+    context.close()
+
+
+def test_structured_summary_rehydrates_cited_evidence_with_crowded_context(tmp_path):
+    path = tmp_path / "memory.db"
+    store = ThreadTurnStore(path, segment_max_turns=2)
+    source_id = store.add_user("前情" * 250 + "NDB-42 的解决办法是更新驱动。", at=100.0)
+    store.add_agent("已经记录。", at=101.0)
+    client = FakeCloudClient(json.dumps({
+        "summary": "讨论了 NDB-42 的解决办法。",
+        "evidence_turn_ids": [source_id, source_id],
+    }))
+    scheduler = ThreadMaintenanceScheduler(
+        store, SegmentSummarizer(client, model="fake", timeout_s=2.0), summary_failures_max=3,
+    )
+    assert scheduler.tick() is True
+    store.close()
+
+    reopened = ThreadTurnStore(path, segment_max_turns=2)
+    context = WorkingContext(reopened)
+    context.add_user("最近提出问题：" + "长" * 700)
+    context.add_agent("最近回复内容：" + "长" * 700)
+    query = "上次「NDB-42」的处理细节是什么？"
+    snapshot = ContextProjector(max_turns=2).build(context, query=query)
+
+    assert snapshot.summary_sources[0].evidence_turn_ids == (source_id,)
+    assert snapshot.summary_sources[0].first_turn_id == source_id
+    assert snapshot.summary_sources[0].last_turn_id == source_id + 1
+    assert [turn["id"] for turn in snapshot.recalled_turns] == [source_id]
+    assert "NDB-42 的解决办法是更新驱动" in snapshot.recalled_turns[0]["content"]
+    assert len(snapshot.recalled_turns[0]["content"]) <= 320
+    builder = CloudViewBuilder()
+    model_context = builder.format(builder.enrich(snapshot, None, query), query, max_content_chars=420)
+    assert f"补查原文 Turn {source_id}" in model_context
+    assert "NDB-42 的解决办法是更新驱动" in model_context
+    assert "最近提出问题" in model_context
+    assert "最近回复内容" in model_context
+    assert query in model_context
     context.close()
 
 
@@ -88,7 +127,7 @@ def test_scheduler_processes_closed_segment_in_background_and_closes(tmp_path):
     scheduler.close(timeout_s=1.0)
     scheduler.close(timeout_s=1.0)
 
-    assert ContextProjector().build(context).summaries == ("后台摘要完成。",)
+    assert ContextProjector(max_turns=0).build(context).summaries == ("后台摘要完成。",)
     context.close()
 
 
@@ -108,7 +147,7 @@ def test_scheduler_close_performs_bounded_flush_of_closed_segment(tmp_path):
 
     scheduler.close(timeout_s=1.0)
 
-    assert ContextProjector().build(context).summaries == ("关闭前已完成。",)
+    assert ContextProjector(max_turns=0).build(context).summaries == ("关闭前已完成。",)
     context.close()
 
 
@@ -181,7 +220,7 @@ def test_summary_failure_backs_off_then_recovers_without_permanent_fuse(tmp_path
 
     now[0] = 101.0
     assert scheduler.tick() is True
-    assert ContextProjector().build(context).summaries == ("重试成功。",)
+    assert ContextProjector(max_turns=0).build(context).summaries == ("重试成功。",)
     context.close()
 
 
@@ -248,7 +287,7 @@ def test_running_summary_is_single_flight_and_keeps_raw_fallback(tmp_path):
     assert client.called.wait(1.0)
 
     assert scheduler.tick() is False
-    snapshot = ContextProjector().build(context)
+    snapshot = ContextProjector(max_turns=0).build(context)
     assert [turn["content"] for turn in snapshot.fallback_turns] == [
         "摘要期间仍需可见"
     ]

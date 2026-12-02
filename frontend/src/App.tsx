@@ -10,7 +10,7 @@ export default function App() {
   const voice = useVoiceControl();
   return (
     <div className="app-shell">
-      <ChatPanel onSend={chat.sendMessage} onCancel={chat.cancel} voice={voice} />
+      <ChatPanel chat={chat} voice={voice} />
       <ConsoleDrawer />
     </div>
   );

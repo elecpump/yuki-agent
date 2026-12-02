@@ -25,6 +25,8 @@ class AsrSession:
         clock: Callable[[], float] = time.monotonic,
         speech_buffer: SpeechBuffer | None = None,
         on_utterance=None,
+        on_partial_audio=None,
+        on_partial_text: Callable[[int, str], None] | None = None,
     ) -> None:
         self._listen_timeout_s = max(0.0, float(listen_timeout_s))
         self._listen_window_s = max(0.0, float(listen_window_s))
@@ -36,6 +38,11 @@ class AsrSession:
                 self._speech_buffer.on_utterance = on_utterance
             except Exception:
                 logger.warning("speech buffer utterance rewire failed", exc_info=True)
+        if isinstance(self._speech_buffer, SpeechBuffer):
+            self._speech_buffer.on_partial = on_partial_audio
+        self._on_partial_text = on_partial_text
+        self._partial_revision = 0
+        self._partial_text = ""
         pre_roll_frames = int(max(0.0, float(pre_roll_s)) * 1000 / max(1, int(audio_frame_ms)))
         self._pre_roll: deque = deque(maxlen=pre_roll_frames)
         self._state = "idle"
@@ -68,6 +75,7 @@ class AsrSession:
     def cancel(self) -> dict:
         with self._lock:
             self.return_to_idle()
+            self._pre_roll.clear()
             return self.snapshot()
 
     def begin(self) -> list:
@@ -104,7 +112,7 @@ class AsrSession:
 
     def _add_frame_locked(self, samples) -> None:
         self._speech_buffer.add_frame(samples)
-        if self._listening and self.has_speech():
+        if self._listening and self._state != "processing" and self.has_speech():
             self._state = "speaking"
             self._last_activity = self._clock()
 
@@ -120,6 +128,7 @@ class AsrSession:
         with self._lock:
             if not self._listening or self._session_id != session_id:
                 return False
+            self._partial_revision += 1
             self._state = "processing"
             self._last_activity = self._clock()
             return True
@@ -130,6 +139,26 @@ class AsrSession:
                 return False
             return self._listening and self._session_id == session_id
 
+    def partial_ticket(self) -> tuple[int, int] | None:
+        with self._lock:
+            if self._session_id is None or self._state not in {"listening", "speaking"}:
+                return None
+            return self._session_id, self._partial_revision
+
+    def publish_partial(self, ticket: tuple[int, int], text: str) -> None:
+        with self._lock:
+            if self._on_partial_text is None or self.partial_ticket() != ticket:
+                return
+            if text and text != self._partial_text:
+                self._partial_text = text
+                self._on_partial_text(ticket[0], text)
+
+    def _clear_partial(self) -> None:
+        self._partial_revision += 1
+        if self._partial_text and self._session_id is not None and self._on_partial_text:
+            self._partial_text = ""
+            self._on_partial_text(self._session_id, "")
+
     def finish(self, session_id: int | None) -> None:
         """_finish_stt_session：识别完成后回 listening 或保持 speaking。"""
         with self._lock:
@@ -137,6 +166,7 @@ class AsrSession:
                 return
             if not self._listening:
                 return
+            self._clear_partial()
             if self.has_speech():
                 self._state = "speaking"
                 return
@@ -159,6 +189,7 @@ class AsrSession:
         with self._lock:
             if self._state == "tts":
                 return
+            self._clear_partial()
             self._generation += 1
             self._session_id = None
             self._state = "idle"
@@ -171,6 +202,7 @@ class AsrSession:
         with self._lock:
             if self._state == "tts":
                 return
+            self._clear_partial()
             self._generation += 1
             self._session_id = None
             self._state = "tts"
@@ -194,5 +226,6 @@ class AsrSession:
 
     def reset(self) -> None:
         with self._lock:
+            self._clear_partial()
             self._pre_roll.clear()
             self._speech_buffer.reset()

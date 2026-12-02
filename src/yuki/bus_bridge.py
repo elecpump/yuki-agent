@@ -119,6 +119,8 @@ class BusCompatibilityBridge:
         self._thread = None
 
     def _enqueue_event(self, topic: str, payload: Any) -> None:
+        if topic in {Topics.CHAT_DELTA, Topics.ASR_PARTIAL}:
+            return
         try:
             self._queue.put_nowait((topic, payload, current_trace_id()))
         except queue.Full:

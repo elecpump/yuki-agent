@@ -1,5 +1,6 @@
 import { Button } from "antd";
 import { useEffect, useRef } from "react";
+import type { ChatActions } from "../../state/hooks/useChat";
 import { useAppStore } from "../../state/store";
 import type { VoiceControl } from "../../state/hooks/useVoiceControl";
 import { ChatInput } from "./ChatInput";
@@ -7,13 +8,15 @@ import { MessageBubble } from "./MessageBubble";
 import { ThinkingIndicator } from "./ThinkingIndicator";
 
 interface ChatPanelProps {
-  onSend: (text: string) => boolean;
-  onCancel: () => void;
+  chat: ChatActions;
   voice: VoiceControl;
 }
 
-export function ChatPanel({ onSend, onCancel, voice }: ChatPanelProps) {
+export function ChatPanel({ chat, voice }: ChatPanelProps) {
+  const { sendMessage, cancel, desktopAnalysis } = chat;
   const messages = useAppStore((state) => state.messages);
+  const assistantText = useAppStore((state) => state.assistantPreview?.text);
+  const asrText = useAppStore((state) => state.asrPreview?.text);
   const pending = useAppStore((state) => state.pending);
   const sendLocked = useAppStore((state) => state.sendLocked);
   const chatHistoryLoading = useAppStore((state) => state.chatHistoryLoading);
@@ -28,8 +31,11 @@ export function ChatPanel({ onSend, onCancel, voice }: ChatPanelProps) {
   else if (chatWsState !== "open") disabledReason = "对话通道连接中，输入内容会保留";
 
   useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, pending]);
+    listRef.current?.scrollTo({
+      top: listRef.current.scrollHeight,
+      behavior: assistantText || asrText ? "auto" : "smooth",
+    });
+  }, [messages, pending, assistantText, asrText, desktopAnalysis.busy, desktopAnalysis.canResume]);
 
   return (
     <main className="chat-panel">
@@ -47,7 +53,7 @@ export function ChatPanel({ onSend, onCancel, voice }: ChatPanelProps) {
       </header>
       <div className="message-list" ref={listRef}>
         <div className="message-list-inner">
-          {messages.length === 0 ? (
+          {messages.length === 0 && !asrText ? (
             <div className="empty-chat">
               <h1>晚上好。</h1>
               <p>我在这里。可以聊聊你正在看的内容，也可以只是说说今天发生了什么。</p>
@@ -55,8 +61,26 @@ export function ChatPanel({ onSend, onCancel, voice }: ChatPanelProps) {
           ) : (
             messages.map((message) => <MessageBubble key={message.id} message={message} />)
           )}
+          {asrText && (
+            <MessageBubble message={{ id: "asr-preview", role: "user", text: asrText, createdAt: 0 }} />
+          )}
+          {assistantText && (
+            <MessageBubble message={{
+              id: "assistant-preview", role: "assistant", text: assistantText, createdAt: 0,
+            }} />
+          )}
           {pending && (
-            <ThinkingIndicator onCancel={onCancel} mayBeQueued={requestMayBeQueued} />
+            <ThinkingIndicator
+              onCancel={cancel} mayBeQueued={requestMayBeQueued} streaming={Boolean(assistantText)}
+            />
+          )}
+          {(desktopAnalysis.busy || desktopAnalysis.canResume || desktopAnalysis.error) && (
+            <div className="thinking" role="status">
+              <span>{desktopAnalysis.error || (desktopAnalysis.busy ? "正在分析桌面…" : "桌面分析已中断")}</span>
+              {desktopAnalysis.canResume && (
+                <Button size="small" disabled={pending} onClick={desktopAnalysis.resume}>继续分析</Button>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -64,7 +88,9 @@ export function ChatPanel({ onSend, onCancel, voice }: ChatPanelProps) {
       <ChatInput
         disabled={chatHistoryLoading || sendLocked || chatWsState !== "open"}
         disabledReason={disabledReason}
-        onSend={onSend}
+        desktopDisabled={pending || desktopAnalysis.busy}
+        desktopDisabledReason={desktopAnalysis.busy ? "正在分析桌面，输入内容会保留" : undefined}
+        onSend={sendMessage}
         voiceStatus={voice.status}
         voicePending={voice.pending}
         voiceError={voice.error}

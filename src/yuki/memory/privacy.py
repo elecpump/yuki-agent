@@ -66,6 +66,7 @@ class MemoryAccess:
         memory_type: str | None = None,
         top_k: int = 5,
         min_sensitivity: int = 0,
+        touch: bool = True,
     ) -> list[dict]:
         candidates = self._manager.query(
             text,
@@ -75,8 +76,9 @@ class MemoryAccess:
             touch=False,
         )
         returned = self._policy.filter(candidates, purpose)[:top_k]
-        for memory in returned:
-            self._manager.touch(memory["id"])
+        if touch:
+            for memory in returned:
+                self._manager.touch(memory["id"])
         return returned
 
     def list(

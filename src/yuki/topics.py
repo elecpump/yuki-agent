@@ -1,11 +1,13 @@
 class Topics:
     AWAKE = "event/awake"
     REPLY = "event/reply"
+    CHAT_DELTA = "event/chat_delta"
     VOICE_TURN = "event/voice_turn"
     FOCUS_CHANGED = "event/focus_changed"
     CONTENT_READY = "event/perception/content_ready"
     SITUATION_UPDATE = "event/perception/situation_update"
     USER_UTTERANCE = "event/perception/user_utterance"
+    ASR_PARTIAL = "event/perception/asr_partial"
     HEARTBEAT = "event/heartbeat"
     MIC = "audio/mic"
     TTS_REF = "audio/tts_ref"

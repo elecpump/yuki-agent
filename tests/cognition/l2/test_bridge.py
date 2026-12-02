@@ -1,3 +1,4 @@
+import builtins
 import json
 
 import pytest
@@ -19,14 +20,22 @@ class TurnClient:
         self._responses = list(responses)
         self.calls = []
 
-    def chat(self, messages, tools=None, timeout_s=None):
+    def chat(self, messages, tools=None, timeout_s=None, *, max_tokens=None):
         self.calls.append((messages, tools, timeout_s))
         return self._responses.pop(0)
+
+
+@pytest.fixture(params=["native", "langgraph"])
+def text_backend(request):
+    if request.param == "langgraph":
+        pytest.importorskip("langgraph")
+    return request.param
 
 
 def test_generate_single_turn_text():
     client = TurnClient([{"choices": [{"message": {"content": "你好呀"}}]}])
     bridge = CloudBridge(client, registry=FunctionRegistry())
+    assert bridge.text_loop is bridge.loop
     out = bridge.generate("你好")
     assert out == "你好呀"
     messages = client.calls[0][0]
@@ -54,7 +63,7 @@ def test_generate_tool_call_loop():
     assert client.calls[0][1][0]["function"]["name"] == "echo"
 
 
-def test_generate_tool_results_do_not_send_private_memory_to_cloud(tmp_path):
+def test_generate_tool_results_do_not_send_private_memory_to_cloud(tmp_path, text_backend):
     manager = MemoryManager(MemoryStore(tmp_path / "m.db"))
     manager.write("preference", "安静公开偏好", sensitivity=0)
     manager.write("preference", "安静私密偏好", sensitivity=1)
@@ -70,13 +79,14 @@ def test_generate_tool_results_do_not_send_private_memory_to_cloud(tmp_path):
     ]}}]}
     client = TurnClient([tool_response, {"choices": [{"message": {"content": "最终回答"}}]}])
 
-    bridge = CloudBridge(client, registry=registry)
+    bridge = CloudBridge(client, registry=registry, text_backend=text_backend)
     bridge.generate("安静")
 
     tool_message = client.calls[1][0][-1]
     tool_result = json.loads(tool_message["content"])
     contents = [m["content"] for m in tool_result["result"]]
     assert contents == ["安静公开偏好"]
+    manager.close()
 
 
 def test_generate_empty_reply_raises():
@@ -86,16 +96,17 @@ def test_generate_empty_reply_raises():
         bridge.generate("x")
 
 
-def test_generate_tool_loop_exhaustion_raises():
+@pytest.mark.parametrize("max_turns", [3, 20])
+def test_generate_tool_loop_exhaustion_raises(text_backend, max_turns):
     registry = FunctionRegistry()
     registry.tool("echo", description="e", params=None)(lambda p: "ok")
     tool_response = {"choices": [{"message": {"content": "", "tool_calls": [
         {"id": "c", "type": "function", "function": {"name": "echo", "arguments": "{}"}}]}}]}
-    client = TurnClient([tool_response] * 5)
-    bridge = CloudBridge(client, registry=registry, max_turns=3)
-    with pytest.raises(CloudError):
+    client = TurnClient([tool_response] * max_turns)
+    bridge = CloudBridge(client, registry=registry, max_turns=max_turns, text_backend=text_backend)
+    with pytest.raises(CloudError, match=f"exceeded max_turns={max_turns}"):
         bridge.generate("x")
-    assert len(client.calls) == 3
+    assert len(client.calls) == max_turns
 
 
 def test_generate_missing_message_key_raises_cloud_error():
@@ -111,7 +122,7 @@ def test_generate_wraps_context_errors_as_cloud_error():
     client = TurnClient([{"choices": [{"message": {"content": "x"}}]}])
     bridge = CloudBridge(client)
     with pytest.raises(CloudError):
-        bridge.generate("x", context=ContextSnapshot(situation={"topic": "x", "key_points": [123]}))
+        bridge.generate("x", context=ContextSnapshot(situation={"topic": "x", "key_points": 123}))
     assert client.calls == []
 
 
@@ -162,9 +173,9 @@ def test_generate_uses_provided_system_prompt_as_is():
     assert system_messages[0]["content"].startswith("你好呀{persona}保持这样")
 
 
-def test_set_system_prompt_updates():
+def test_set_system_prompt_updates(text_backend):
     client = TurnClient([{"choices": [{"message": {"content": "回答"}}]}])
-    bridge = CloudBridge(client, system_prompt="初始")
+    bridge = CloudBridge(client, system_prompt="初始", text_backend=text_backend)
     bridge.set_system_prompt("新的系统提示")
     assert isinstance(bridge.loop, AgentLoop)
     assert bridge.loop._system == "新的系统提示"
@@ -172,6 +183,46 @@ def test_set_system_prompt_updates():
     system_messages = [m for m in client.calls[0][0] if m["role"] == "system"]
     assert len(system_messages) == 1
     assert system_messages[0]["content"].startswith("新的系统提示")
+
+
+def test_generate_langgraph_uses_selected_loop_with_fresh_state(monkeypatch):
+    pytest.importorskip("langgraph")
+    from yuki.cognition.l2.langgraph_loop import LangGraphAgentLoop
+
+    client = TurnClient([
+        {"choices": [{"message": {"content": "第一条回复"}}]},
+        {"choices": [{"message": {"content": "第二条回复"}}]},
+    ])
+    bridge = CloudBridge(client, text_backend="langgraph")
+    assert isinstance(bridge.text_loop, LangGraphAgentLoop)
+    assert bridge.text_loop is not bridge.loop
+
+    def unexpected_native_run(*args, **kwargs):
+        pytest.fail("configured text requests must use LangGraph")
+
+    monkeypatch.setattr(bridge.loop, "run", unexpected_native_run)
+
+    assert bridge.generate("第一条输入") == "第一条回复"
+    assert bridge.generate("第二条输入") == "第二条回复"
+    second_messages, _, _ = client.calls[1]
+    assert len(second_messages) == 2
+    assert "第二条输入" in second_messages[1]["content"]
+    assert "第一条输入" not in second_messages[1]["content"]
+
+
+def test_langgraph_opt_in_requires_optional_dependency(monkeypatch):
+    original_import = builtins.__import__
+
+    def import_without_langgraph(name, *args, **kwargs):
+        if name == "yuki.cognition.l2.langgraph_loop":
+            raise ModuleNotFoundError("No module named 'langgraph'", name="langgraph")
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", import_without_langgraph)
+        CloudBridge(TurnClient([]))
+        with pytest.raises(RuntimeError, match=r"pip install -e '\.\[langgraph\]'"):
+            CloudBridge(TurnClient([]), text_backend="langgraph")
 
 
 def test_refine_persona_calls_client():

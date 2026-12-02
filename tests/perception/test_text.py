@@ -1,8 +1,17 @@
-import time
+import sys
 import threading
+import time
+from types import SimpleNamespace
 
 from yuki.config import TextConfig
-from yuki.perception.text import TextExtractorChain, TextStore
+from yuki.perception.capture import FrameStore
+from yuki.perception.text import (
+    OcrTextProvider,
+    StoredDomTextProvider,
+    TextExtractorChain,
+    TextStore,
+    UiaTextProvider,
+)
 
 
 class Provider:
@@ -61,6 +70,57 @@ def test_text_store_falls_back_when_frame_id_has_no_dom_match():
     )
 
     assert result["text_id"] == dom["text_id"]
+
+
+def test_dom_fallback_preserves_original_capture_metadata():
+    store = TextStore()
+    store.ingest({
+        "text": "earlier DOM",
+        "hwnd": 100,
+        "frame_id": 7,
+        "frame_ts": 100.25,
+    })
+    provider = StoredDomTextProvider(store, ttl_s=10)
+
+    result = provider.extract({"hwnd": 100, "frame_id": 8, "frame_ts": 101.25})
+
+    assert result["frame_id"] == 7
+    assert result["frame_ts"] == 100.25
+    assert result["hwnd"] == 100
+
+
+def test_ocr_reports_the_frame_it_processed_instead_of_the_request_frame(monkeypatch):
+    frames = FrameStore()
+    requested = frames.store(png=b"old", width=1, height=1, ts=100.0, hwnd=7)
+    processed = frames.store(png=b"new", width=1, height=1, ts=102.0, hwnd=8)
+    provider = OcrTextProvider(frames)
+    monkeypatch.setattr(provider, "_recognize", lambda png: png.decode("ascii"))
+    try:
+        evidence = provider.extract({
+            "frame_id": requested["frame_id"],
+            "frame_ts": requested["ts"],
+            "hwnd": requested["hwnd"],
+        })
+    finally:
+        provider._executor.shutdown()
+
+    assert evidence["text"] == "new"
+    assert evidence["frame_id"] == processed["frame_id"]
+    assert evidence["frame_ts"] == processed["ts"]
+    assert evidence["hwnd"] == processed["hwnd"]
+
+
+def test_live_uia_does_not_claim_requested_frame_identity(monkeypatch):
+    control = SimpleNamespace(Name="live text", Value="", GetChildren=list)
+    uia = SimpleNamespace(ControlFromHandle=lambda _hwnd: control)
+    monkeypatch.setitem(sys.modules, "uiautomation", uia)
+
+    evidence = UiaTextProvider().extract({"frame_id": 7, "frame_ts": 100.25, "hwnd": 100})
+
+    assert evidence["text"] == "live text"
+    assert evidence["hwnd"] == 100
+    assert "frame_id" not in evidence
+    assert "frame_ts" not in evidence
 
 
 def test_text_chain_uses_first_available_provider():
@@ -129,6 +189,21 @@ def test_text_chain_times_out_slow_provider_and_tries_next():
     assert result["source"] == "fast"
     assert len(slow.calls) == 1
     assert len(fast.calls) == 1
+
+
+def test_text_chain_reports_timeout_only_when_no_fallback_produces_text():
+    class TimedOutProvider(Provider):
+        name = "timed_out"
+
+        def extract(self, payload, frame=None):
+            raise TimeoutError
+
+    empty = Provider(None)
+    with_timeout = TextExtractorChain(config=TextConfig(), providers=[TimedOutProvider(None), empty])
+    without_timeout = TextExtractorChain(config=TextConfig(), providers=[empty])
+
+    assert with_timeout.extract({})["reason"] == "text_timeout"
+    assert without_timeout.extract({})["reason"] == "no_text"
 
 
 def test_text_store_respects_ttl():

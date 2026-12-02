@@ -66,6 +66,22 @@ export interface HistoryTurn {
   ts: number;
 }
 
+export interface DesktopAnalysisResult {
+  text: string;
+  ts?: number | null;
+  emotion?: string | null;
+  reason?: string;
+  user_turn_id?: number | null;
+  agent_turn_id?: number | null;
+}
+
+export interface DesktopAnalysisTask {
+  task_id: string;
+  status: "pending" | "running" | "interrupted" | "completed" | "failed";
+  result: DesktopAnalysisResult | null;
+  error: string | null;
+}
+
 export type LocalModelState =
   | "unavailable"
   | "disabled"

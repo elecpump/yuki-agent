@@ -79,7 +79,9 @@ def test_build_deep_situation_uses_layer_confidence_and_source_cache_key():
     assert payload["layer"] == "deep"
     assert payload["confidence"] == 0.85
     assert payload["cache_key"] == "https://x.com/a|75-100"
-    assert deep_cache_key_for(payload) == "https://x.com/a"
+    assert deep_cache_key_for(payload, image_fingerprint="frame-hash") == (
+        "https://x.com/a|image:frame-hash"
+    )
 
 
 def test_build_situation_update_requires_frame_id():

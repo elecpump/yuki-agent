@@ -58,7 +58,7 @@ from yuki.memory.embedding import (
     build_embedding_indexer,
 )
 from yuki.memory.manager import MemoryManager
-from yuki.memory.privacy import MemoryAccess
+from yuki.memory.privacy import MemoryAccess, MemoryPurpose
 from yuki.memory.service import register_memory_services
 from yuki.memory.store import MemoryStore
 from yuki.model_cache import ModelCacheManager
@@ -443,6 +443,10 @@ class CognitionAssembler:
         turns: list[dict],
         limit: int,
     ) -> list[dict]:
+        if limit <= 0:
+            return []
+        access = MemoryAccess(memory)
+        purpose = MemoryPurpose.CLOUD_MODEL_CONTEXT
         related: list[dict] = []
         seen: set[int] = set()
         user_texts = [
@@ -451,7 +455,7 @@ class CognitionAssembler:
             if turn.get("role", turn.get("kind")) == "user"
         ]
         for text in reversed(user_texts):
-            for item in memory.query(text, top_k=limit, touch=False):
+            for item in access.query(text, purpose=purpose, top_k=limit, touch=False):
                 memory_id = int(item["id"])
                 if memory_id in seen:
                     continue
@@ -459,7 +463,7 @@ class CognitionAssembler:
                 related.append(item)
                 if len(related) >= limit:
                     return related
-        for item in memory.list():
+        for item in access.list(purpose=purpose):
             memory_id = int(item["id"])
             if memory_id in seen:
                 continue
@@ -477,6 +481,7 @@ class CognitionAssembler:
             vad_interval_ms=vad_cfg.vad_interval_ms,
             end_silence_ms=vad_cfg.end_silence_ms,
             max_utterance_s=vad_cfg.max_utterance_s,
+            partial_interval_ms=stt_cfg.partial_interval_ms,
         )
 
     def _build_cloud_client(self) -> CloudClient | None:
@@ -513,6 +518,8 @@ class CognitionAssembler:
                 else self.config.cloud.max_turns
             ),
             persona_name=self.config.persona_name,
+            text_backend=self.config.agent_loop.text_backend,
+            desktop_checkpoint_path=self.config.agent_loop.desktop_checkpoint_path,
             loop_kw={
                 "max_duration_s": self.config.agent_loop.max_duration_s,
                 "tool_result_max_chars": self.config.agent_loop.tool_result_max_chars,

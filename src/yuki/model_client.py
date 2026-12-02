@@ -3,13 +3,14 @@ from __future__ import annotations
 import base64
 import io
 import threading
+import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from typing import Any
 
 import numpy as np
 
-from yuki.bus import BusError
+from yuki.bus import BusError, BusTimeoutError
 from yuki.runtime_bus import RuntimeBusProtocol
 
 
@@ -97,7 +98,12 @@ class VlmClient(_ModelClient):
         RemoteModelRegistry(self._bus).submit_operation("unload", "vlm")
 
     def _understand(self, service: str, image: Any, **extra: Any) -> dict:
-        payload = {"image_png_b64": _image_png_b64(image), **extra}
+        payload = {
+            "image_png_b64": _image_png_b64(image),
+            # The client and worker share the host's monotonic clock.
+            "deadline_monotonic_s": time.monotonic() + self._timeout_ms / 1000,
+            **extra,
+        }
         try:
             result = self._bus.request(service, payload, timeout_ms=self._timeout_ms)
             return dict(result.get("context") or {})
@@ -123,17 +129,31 @@ class SttClient(_ModelClient):
         self._timeout_padding_ms = timeout_padding_ms
 
     def recognize(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
+        return self._recognize(samples, sample_rate, partial=False)
+
+    def recognize_partial(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
+        try:
+            return self._recognize(samples, sample_rate, partial=True)
+        except BusError:
+            return ""
+
+    def _recognize(self, samples: np.ndarray, sample_rate: int, *, partial: bool) -> str:
         values = np.asarray(samples, dtype=np.float32).reshape(-1)
         pcm = (np.clip(values, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
         duration_ms = int(len(values) / max(1, sample_rate) * 1000)
+        timeout_ms = duration_ms + self._timeout_padding_ms
+        payload = {
+            "samples_b64": base64.b64encode(pcm).decode("ascii"),
+            "sample_rate": sample_rate,
+            "encoding": "pcm_s16le",
+        }
+        if partial:
+            timeout_ms = 1500
+            payload.update(partial=True, deadline_monotonic_s=time.monotonic() + timeout_ms / 1000)
         result = self._bus.request(
             "model/stt_recognize",
-            {
-                "samples_b64": base64.b64encode(pcm).decode("ascii"),
-                "sample_rate": sample_rate,
-                "encoding": "pcm_s16le",
-            },
-            timeout_ms=duration_ms + self._timeout_padding_ms,
+            payload,
+            timeout_ms=timeout_ms,
         )
         return str(result.get("text", ""))
 
@@ -166,6 +186,63 @@ class LocalChatModelClient(_ModelClient):
             timeout_ms=model_timeout + self._timeout_padding_ms,
         )
         return str(result.get("text", ""))
+
+    def generate_stream(
+        self,
+        messages: Sequence[dict],
+        *,
+        max_new_tokens: int = 256,
+        timeout_ms: int | None = None,
+    ) -> Generator[str, None, None]:
+        job_id = uuid.uuid4().hex
+        deadline = (
+            time.monotonic() + (timeout_ms + self._timeout_padding_ms) / 1000
+            if timeout_ms is not None
+            else None
+        )
+        try:
+            self._bus.request(
+                "model/local_generate_start",
+                {
+                    "job_id": job_id,
+                    "messages": list(messages),
+                    "max_new_tokens": max_new_tokens,
+                    "timeout_ms": timeout_ms,
+                },
+                timeout_ms=self._timeout_ms,
+            )
+            after_seq = 0
+            while True:
+                wait_ms = 250
+                if deadline is not None:
+                    remaining_ms = int((deadline - time.monotonic()) * 1000)
+                    if remaining_ms <= 0:
+                        raise BusTimeoutError("local generation timed out")
+                    wait_ms = min(wait_ms, remaining_ms)
+                result = self._bus.request(
+                    "model/local_generate_next",
+                    {"job_id": job_id, "after_seq": after_seq, "wait_ms": wait_ms},
+                    timeout_ms=wait_ms + self._timeout_padding_ms,
+                )
+                if result.get("error"):
+                    raise RuntimeError(str(result["error"]))
+                if result.get("ready"):
+                    sequence = int(result["seq"])
+                    if sequence != after_seq + 1:
+                        raise RuntimeError(
+                            f"local_generation_sequence_gap: expected {after_seq + 1}, got {sequence}"
+                        )
+                    after_seq = sequence
+                    yield str(result["text"])
+                if result.get("done"):
+                    return
+        finally:
+            try:
+                self._bus.request(
+                    "model/local_generate_cancel", {"job_id": job_id}, timeout_ms=self._timeout_ms
+                )
+            except BusError:
+                pass
 
 
 class TtsClient(_ModelClient):

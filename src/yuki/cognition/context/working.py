@@ -1,7 +1,7 @@
 import threading
 import time
 
-from yuki.cognition.context.store import ResponseState, TurnStore
+from yuki.cognition.context.store import ProjectedSegmentSummary, ResponseState, TurnStore
 
 
 class WorkingContext:
@@ -16,30 +16,27 @@ class WorkingContext:
         self._closed = False
         self._lock = threading.RLock()
 
-    def add_user(self, text: str) -> int | None:
-        return self._add("user", text)
+    def add_user(self, text: str, *, request_id: str | None = None) -> int | None:
+        with self._lock:
+            return self._store.add_user(text, at=time.time(), request_id=request_id)
 
-    def add_agent(self, text: str, *, reply_to_turn_id: int | None = None) -> int | None:
-        return self._add("agent", text, reply_to_turn_id=reply_to_turn_id)
-
-    def _add(
+    def add_agent(
         self,
-        kind: str,
         text: str,
         *,
         reply_to_turn_id: int | None = None,
+        at: float | None = None,
     ) -> int | None:
         with self._lock:
-            now = time.time()
-            if kind == "user":
-                turn_id = self._store.add_user(text, at=now)
-            else:
-                turn_id = self._store.add_agent(
-                    text,
-                    at=now,
-                    reply_to_turn_id=reply_to_turn_id,
-                )
-            return turn_id
+            return self._store.add_agent(
+                text,
+                at=time.time() if at is None else at,
+                reply_to_turn_id=reply_to_turn_id,
+            )
+
+    def completed_reply(self, request_id: str, text: str) -> dict | None:
+        with self._lock:
+            return self._store.completed_reply(request_id, text)
 
     def mark_response(self, user_turn_id: int, state: ResponseState) -> None:
         with self._lock:
@@ -61,9 +58,25 @@ class WorkingContext:
         with self._lock:
             return self._store.items()
 
-    def projection_items(self) -> tuple[list[dict], list[str], list[dict]]:
+    def projection_items(
+        self,
+        *,
+        recent_limit: int = 20,
+        summary_limit: int = 16,
+        fallback_limit: int = 8,
+        exclude_turn_id: int | None = None,
+    ) -> tuple[list[dict], list[ProjectedSegmentSummary], list[dict]]:
         with self._lock:
-            return self._store.projection_items()
+            return self._store.projection_items(
+                recent_limit=recent_limit,
+                summary_limit=summary_limit,
+                fallback_limit=fallback_limit,
+                exclude_turn_id=exclude_turn_id,
+            )
+
+    def summary_turns(self, segment_id: int, *, limit: int) -> list[dict]:
+        with self._lock:
+            return self._store.summary_turns(segment_id, limit=limit)
 
     def close(self) -> None:
         with self._lock:

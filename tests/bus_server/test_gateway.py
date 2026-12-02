@@ -1,5 +1,8 @@
 import asyncio
+import sqlite3
+import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -358,7 +361,11 @@ def test_gateway_does_not_expose_memory_management_endpoints():
     assert runtime._started is False
 
 
-def test_gateway_chat_rest_uses_cognition_chat_rpc_and_stores_task():
+@pytest.mark.parametrize(
+    "request_mode,forwarded_mode",
+    [({}, {}), ({"mode": "chat"}, {}), ({"mode": "desktop_analysis"}, {"mode": "desktop_analysis"})],
+)
+def test_gateway_chat_rest_uses_cognition_chat_rpc_and_stores_task(request_mode, forwarded_mode):
     bus = FakeBus()
     calls = []
 
@@ -367,21 +374,153 @@ def test_gateway_chat_rest_uses_cognition_chat_rpc_and_stores_task():
         return {"text": f"reply:{payload['text']}", "ts": 1.0, "spoke": True}
 
     bus.respond(COGNITION_CHAT_SERVICE, chat)
-    runtime, client = _client(bus=bus)
+    _, client = _client(bus=bus)
 
     with client:
-        response = client.post("/api/chat", json={"text": "你好"})
+        response = client.post("/api/chat", json={"text": "你好", **request_mode})
         body = response.json()
         task = client.get(f"/api/chat/{body['task_id']}").json()
 
     assert response.status_code == 200
-    assert calls[0]["text"] == "你好"
-    assert "session_id" not in calls[0]
-    assert calls[0]["task_id"] == body["task_id"]
+    assert calls == [{"text": "你好", "task_id": body["task_id"], **forwarded_mode}]
     assert body["status"] == "completed"
     assert body["result"]["text"] == "reply:你好"
     assert task == body
     assert not any(topic == Topics.REPLY for topic, _ in bus.published)
+
+
+def _desktop_config(tmp_path):
+    return Config(agent_loop={"desktop_checkpoint_path": str(tmp_path / "desktop-tasks.db")})
+
+
+def _wait_for_desktop_task(client, url, status):
+    deadline = time.monotonic() + 3
+    while True:
+        response = client.get(url)
+        assert response.status_code == 200
+        task = response.json()
+        if task["status"] == status or time.monotonic() >= deadline:
+            assert task["status"] == status
+            return task
+        time.sleep(0.01)
+
+
+def test_gateway_returns_desktop_task_id_before_worker_finishes_and_resumes_idempotently(tmp_path):
+    bus = FakeBus()
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+    reply = {"text": "桌面分析完成", "ts": 1.0, "spoke": True}
+
+    def chat(payload):
+        calls.append(payload)
+        started.set()
+        assert release.wait(timeout=3)
+        return reply
+
+    bus.respond(COGNITION_CHAT_SERVICE, chat)
+    _, client = _client(config=_desktop_config(tmp_path), bus=bus)
+
+    with client:
+        try:
+            created = client.post("/api/chat/desktop-tasks", json={"text": " 分析窗口 "})
+            assert created.status_code == 202
+            task_id = created.json()["task_id"]
+            assert created.json() == {
+                "task_id": task_id, "status": "pending", "result": None, "error": "",
+            }
+            assert started.wait(timeout=3)
+            url = f"/api/chat/desktop-tasks/{task_id}"
+            assert client.get(url).json()["status"] == "running"
+            active = client.post(f"{url}/resume")
+            assert active.status_code == 202
+            assert active.json()["status"] == "running"
+        finally:
+            release.set()
+        completed = _wait_for_desktop_task(client, url, "completed")
+        assert completed["result"] == reply
+        assert client.post(f"{url}/resume").json() == completed
+
+    assert calls == [{
+        "text": "分析窗口", "task_id": task_id, "mode": "desktop_analysis", "checkpointed": True,
+    }]
+
+
+def test_gateway_recovers_desktop_task_status_after_reopening_database(tmp_path):
+    config = _desktop_config(tmp_path)
+    bus = FakeBus()
+    calls = []
+
+    def chat(payload):
+        calls.append(payload)
+        return {"text": "续跑完成", "spoke": True}
+
+    bus.respond(COGNITION_CHAT_SERVICE, chat)
+    _, client = _client(config=config, bus=bus)
+    with client:
+        task_id = client.post("/api/chat/desktop-tasks", json={"text": "分析页面"}).json()["task_id"]
+        url = f"/api/chat/desktop-tasks/{task_id}"
+        _wait_for_desktop_task(client, url, "completed")
+
+    # Simulate a previous process exiting with a job still in progress.
+    with closing(sqlite3.connect(config.agent_loop.desktop_checkpoint_path)) as db, db:
+        db.execute(
+            "UPDATE desktop_tasks SET status = 'running', result = NULL WHERE task_id = ?",
+            (task_id,),
+        )
+
+    _, restarted = _client(config=config, bus=bus)
+    with restarted:
+        interrupted = restarted.get(url).json()
+        assert interrupted["status"] == "interrupted"
+        assert len(calls) == 1
+        resumed = restarted.post(f"{url}/resume")
+        assert resumed.status_code == 202
+        assert resumed.json()["task_id"] == task_id
+        _wait_for_desktop_task(restarted, url, "completed")
+
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+
+
+def test_gateway_preserves_actionable_desktop_task_failure_for_resume(tmp_path):
+    bus = FakeBus()
+    calls = []
+
+    def chat(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            return {
+                "text": "请先启用云端模型。",
+                "spoke": False,
+                "reason": "desktop_analysis_unavailable",
+            }
+        return {"text": "续跑完成", "spoke": True, "reason": "desktop_analysis"}
+
+    bus.respond(COGNITION_CHAT_SERVICE, chat)
+    _, client = _client(config=_desktop_config(tmp_path), bus=bus)
+
+    with client:
+        created = client.post("/api/chat/desktop-tasks", json={"text": "分析页面"}).json()
+        url = f"/api/chat/desktop-tasks/{created['task_id']}"
+        failed = _wait_for_desktop_task(client, url, "failed")
+        assert failed["result"] is None
+        assert failed["error"] == "请先启用云端模型。"
+        assert client.post(f"{url}/resume").status_code == 202
+        _wait_for_desktop_task(client, url, "completed")
+
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+
+
+def test_gateway_rejects_empty_desktop_task_and_unknown_task_id(tmp_path):
+    _, client = _client(config=_desktop_config(tmp_path))
+    url = "/api/chat/desktop-tasks"
+
+    with client:
+        assert client.post(url, json={"text": " "}).status_code == 400
+        assert client.get(f"{url}/unknown").status_code == 404
+        assert client.post(f"{url}/unknown/resume").status_code == 404
 
 
 def test_gateway_does_not_expose_soul_endpoint():
@@ -393,11 +532,14 @@ def test_gateway_does_not_expose_soul_endpoint():
     assert response.status_code == 404
 
 
-def test_gateway_ws_chat_wraps_single_rpc_reply_as_done_chunk():
+@pytest.mark.parametrize("request_mode", [{}, {"mode": "desktop_analysis"}])
+def test_gateway_ws_chat_wraps_single_rpc_reply_as_done_chunk(request_mode):
     bus = FakeBus()
-    bus.respond(
-        COGNITION_CHAT_SERVICE,
-        lambda payload: {
+    calls = []
+
+    def chat(payload):
+        calls.append(payload)
+        return {
             "text": "pong",
             "ts": 1.0,
             "spoke": True,
@@ -405,14 +547,14 @@ def test_gateway_ws_chat_wraps_single_rpc_reply_as_done_chunk():
             "emotion": "warm",
             "user_turn_id": 10,
             "agent_turn_id": 11,
-        },
-    )
-    runtime, client = _client(bus=bus)
+        }
 
-    with client:
-        with client.websocket_connect("/ws/chat") as ws:
-            ws.send_json({"type": "user_input", "text": "ping"})
-            message = ws.receive_json()
+    bus.respond(COGNITION_CHAT_SERVICE, chat)
+    _, client = _client(bus=bus)
+
+    with client, client.websocket_connect("/ws/chat") as ws:
+        ws.send_json({"type": "user_input", "text": "ping", **request_mode})
+        message = ws.receive_json()
 
     assert message["type"] == "assistant_chunk"
     assert message["text"] == "pong"
@@ -424,6 +566,109 @@ def test_gateway_ws_chat_wraps_single_rpc_reply_as_done_chunk():
     assert message["emotion"] == "warm"
     assert message["user_turn_id"] == 10
     assert message["turn_id"] == 11
+    assert calls == [{"text": "ping", "task_id": message["task_id"], **request_mode}]
+
+
+def test_gateway_rejects_unsupported_chat_mode_on_http_and_ws():
+    bus = FakeBus()
+    bus.respond(COGNITION_CHAT_SERVICE, lambda payload: pytest.fail(f"Unexpected RPC {payload}"))
+    _, client = _client(bus=bus)
+    bad_request = {"text": "你好", "mode": "unsupported"}
+
+    with client:
+        response = client.post("/api/chat", json=bad_request)
+        with client.websocket_connect("/ws/chat") as ws:
+            ws.send_json({"type": "user_input", **bad_request})
+            message = ws.receive_json()
+
+    assert response.status_code == 422
+    assert message == {
+        "type": "assistant_chunk",
+        "task_id": "",
+        "text": "",
+        "done": True,
+        "status": "failed",
+        "error": "不支持的聊天模式",
+    }
+
+
+def test_gateway_streams_deltas_and_resets_only_to_requesting_socket():
+    bus = FakeBus()
+    runtime, client = _client(bus=bus)
+    reset_ready = threading.Event()
+    final_ready = threading.Event()
+
+    def chat(payload):
+        task_id = payload["task_id"]
+        if payload["text"] != "stream":
+            assert "request_id" not in payload
+            return {"text": "classic final"}
+        assert payload["request_id"] == task_id
+        runtime.on_chat_delta(Topics.CHAT_DELTA, {"request_id": "spoofed-id", "text": "unrouted"})
+        runtime.on_chat_delta(Topics.CHAT_DELTA, {"request_id": task_id, "text": "provisional"})
+        assert reset_ready.wait(5)
+        runtime.on_chat_delta(
+            Topics.CHAT_DELTA, {"request_id": task_id, "text": "", "reset": True},
+        )
+        assert final_ready.wait(5)
+        runtime.on_chat_delta(Topics.CHAT_DELTA, {"request_id": task_id, "text": "real "})
+        return {"text": "real answer", "user_turn_id": 4, "agent_turn_id": 5}
+
+    bus.respond(COGNITION_CHAT_SERVICE, chat)
+    with client, client.websocket_connect("/ws/chat") as first, client.websocket_connect(
+        "/ws/chat",
+    ) as second:
+        first.send_json({"text": "stream", "stream": True, "request_id": "spoofed-id"})
+        chunk = first.receive_json()
+        try:
+            task_id = chunk["task_id"]
+            assert task_id != "spoofed-id"
+            assert chunk == {
+                "type": "assistant_chunk", "task_id": task_id, "text": "provisional",
+                "done": False, "status": "streaming",
+            }
+            second.send_json({"text": "classic"})
+            assert second.receive_json()["text"] == "classic final"
+            reset_ready.set()
+            reset = first.receive_json()
+            assert reset == {**chunk, "text": "", "reset": True}
+        finally:
+            reset_ready.set()
+            final_ready.set()
+        assert first.receive_json() == {**chunk, "text": "real "}
+        final = first.receive_json()
+        assert final["done"] is True
+        assert final["text"] == "real answer"
+        assert final["task_id"] == task_id
+        assert (final["user_turn_id"], final["turn_id"]) == (4, 5)
+        runtime.on_chat_delta(Topics.CHAT_DELTA, {"request_id": task_id, "text": "late"})
+        asr = {"text": "partial", "session_id": 2, "ts": 3.0}
+        runtime.on_asr_partial(Topics.ASR_PARTIAL, asr)
+        assert first.receive_json() == second.receive_json() == {"type": "asr_partial", "data": asr}
+
+
+def test_gateway_removes_stream_subscription_when_socket_disconnects():
+    bus = FakeBus()
+    runtime, client = _client(bus=bus)
+    allow_reply = threading.Event()
+
+    def chat(payload):
+        runtime.on_chat_delta(
+            Topics.CHAT_DELTA, {"request_id": payload["request_id"], "text": "part"},
+        )
+        assert allow_reply.wait(5)
+        return {"text": "final"}
+
+    bus.respond(COGNITION_CHAT_SERVICE, chat)
+    with client:
+        try:
+            with client.websocket_connect("/ws/chat") as socket:
+                socket.send_json({"text": "stream", "stream": True})
+                task_id = socket.receive_json()["task_id"]
+
+            assert task_id not in runtime._chat_deltas
+        finally:
+            allow_reply.set()
 
 
 def test_gateway_mounts_injected_custom_channel():

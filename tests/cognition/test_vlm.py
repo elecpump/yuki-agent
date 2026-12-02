@@ -225,6 +225,14 @@ def test_load_uses_model_id_cache_dir_and_quant_config(monkeypatch):
     assert calls["processor_kwargs"]["cache_dir"] == "D:/hf"
 
 
+@pytest.mark.parametrize("response", ['{"can_answer": "false"}', {"can_answer": "false"}])
+def test_vision_question_requires_a_boolean_answerability_claim(monkeypatch, response):
+    vlm = VisualUnderstander()
+    monkeypatch.setattr(vlm, "_infer_for_question", lambda image, question: response)
+
+    assert vlm.understand_for_question(None, "有图表吗？")["can_answer"] is False
+
+
 def test_question_prompt_formats_literal_json_without_degrading():
     vlm = VisualUnderstander(model=object(), processor=object())
     prompts = []

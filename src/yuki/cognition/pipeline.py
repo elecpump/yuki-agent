@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Any
 
 from PIL import Image
@@ -140,8 +141,9 @@ class PerceptionPipeline:
         self._clock = clock
         self._deep_interval_s = max(0.0, float(deep_interval_s))
         self._deep_limiter = DeepRateLimiter(self._deep_interval_s, clock=clock)
-        self._latest_deep_payload: dict | None = None
-        self._deep_results: dict[str, dict] = {}
+        self._observation_lock = threading.Lock()
+        self._latest_observation: dict | None = None
+        self._last_understood_frame: tuple[str, int, float | None] | None = None
         self._deep_timer_stop = threading.Event()
         self._deep_timer_thread: threading.Thread | None = None
         self._asr = AsrSession(
@@ -152,6 +154,8 @@ class PerceptionPipeline:
             clock=clock,
             speech_buffer=speech_buffer,
             on_utterance=self._on_utterance,
+            on_partial_audio=self._on_partial_audio,
+            on_partial_text=self._publish_asr_partial,
         )
         self._listen_timeout_s = max(0.0, float(listen_timeout_s))
         self._listen_window_s = max(0.0, float(listen_window_s))
@@ -163,6 +167,7 @@ class PerceptionPipeline:
         self._fast_worker = _LatestJobWorker("yuki-cognition-fast_worker")
         self._deep_worker = _LatestJobWorker("yuki-cognition-deep_worker")
         self._stt_worker = _LatestJobWorker("yuki-cognition-stt")
+        self._stt_preview_worker = _LatestJobWorker("yuki-cognition-stt-preview")
         if start_deep_timer:
             self._start_deep_timer()
         if start_asr_watchdog:
@@ -193,6 +198,25 @@ class PerceptionPipeline:
             return
         self._stt_worker.submit(self._recognize_utterance, samples, session_id)
 
+    def _on_partial_audio(self, samples) -> None:
+        ticket = self._asr.partial_ticket()
+        if ticket is not None:
+            self._stt_preview_worker.submit(self._recognize_partial, samples, ticket)
+
+    def _recognize_partial(self, samples, ticket: tuple[int, int]) -> None:
+        if self._asr.partial_ticket() != ticket:
+            return
+        recognize = getattr(self._stt, "recognize_partial", self._stt.recognize)
+        try:
+            text = str(recognize(samples, sample_rate=self._audio_sample_rate) or "").strip()
+        except Exception:
+            logger.debug("partial speech recognition failed", exc_info=True)
+            return
+        self._asr.publish_partial(ticket, text)
+
+    def _publish_asr_partial(self, session_id: int, text: str) -> None:
+        self._bus.publish(Topics.ASR_PARTIAL, {"session_id": session_id, "text": text, "ts": time.time()})
+
     def _recognize_utterance(self, samples, session_id: int | None = None) -> None:
         text = ""
         try:
@@ -212,21 +236,24 @@ class PerceptionPipeline:
                 self._asr.finish(session_id)
 
     def _process_content_ready_fast(self, topic: str, payload: dict) -> None:
-        frame = self._frame_for_payload(payload)
-        if frame_id_for(payload, frame or {}) is None:
+        frame = self._frame_for_payload(payload) or {}
+        if frame_id_for(payload, frame) is None:
+            return
+        if not self._frame_matches_observation(payload, frame):
             return
         context = self._understand_observation_fast(payload, frame)
         if context is None:
             return
-        self._publish_situation(
-            build_situation_update(
-                payload,
-                frame or {},
-                context,
-                layer="fast",
-                confidence=context.get("confidence", 0.6),
-            )
+        update = build_situation_update(
+            payload,
+            frame,
+            context,
+            layer="fast",
+            confidence=context.get("confidence", 0.6),
         )
+        with self._observation_lock:
+            if self._latest_observation is payload:
+                self._publish_situation(update)
 
     def _process_content_ready_deep_if_needed(self, topic: str, payload: dict) -> None:
         frame = self._frame_for_payload(payload)
@@ -245,14 +272,10 @@ class PerceptionPipeline:
         frame: dict | None = None,
         bypass: bool = False,
     ) -> dict | None:
-        if not self._deep_limiter.allow(bypass=bypass):
-            logger.info(
-                "deep understanding skipped by rate limit",
-                source_id=source_id_for(payload),
-            )
-            return None
-        frame = self._frame_for_payload(payload) if frame is None else frame
-        if frame_id_for(payload, frame or {}) is None:
+        if frame is None:
+            frame = self._frame_for_payload(payload) or {}
+        frame_id = frame_id_for(payload, frame)
+        if frame_id is None:
             return None
         if not self._frame_matches_observation(payload, frame):
             logger.info(
@@ -260,20 +283,34 @@ class PerceptionPipeline:
                 source_id=source_id_for(payload),
             )
             return None
+        source_id = source_id_for(payload)
+        frame_key = (source_id, frame_id, frame.get("ts", payload.get("frame_ts")))
+        with self._observation_lock:
+            if self._latest_observation is not None and self._latest_observation is not payload:
+                return None
+            if frame_key == self._last_understood_frame:
+                return None
+        if not self._deep_limiter.allow(bypass=bypass):
+            logger.info("deep understanding skipped by rate limit", source_id=source_id)
+            return None
         context = self._understand_observation_deep(payload, frame)
         if context is None:
             context = {"topic": "", "summary": "", "content_type": "unknown",
                        "key_points": [], "degraded": True, "reason": "no_frame"}
         update = build_situation_update(
             payload,
-            frame or {},
+            frame,
             context,
             layer="deep",
             confidence=0.0 if context.get("degraded") else 0.85,
             reason=context.get("reason", ""),
         )
-        self._deep_results[source_id_for(payload)] = update
-        self._publish_situation(update)
+        with self._observation_lock:
+            if self._latest_observation is not None and self._latest_observation is not payload:
+                return None
+            if not update["degraded"]:
+                self._last_understood_frame = frame_key
+            self._publish_situation(update)
         return update
 
     def _safe_text_evidence(self, payload: dict, frame: dict | None) -> dict:
@@ -299,13 +336,18 @@ class PerceptionPipeline:
             "confidence": 0.0,
         }
 
-    def _understand_observation_deep(self, payload: dict, frame: dict | None) -> dict | None:
+    def _understand_observation_deep(
+        self, payload: dict, frame: dict | None, *, question: str | None = None,
+    ) -> dict | None:
         if not frame or not frame.get("png"):
             return None
         image = decode_png_b64(frame["png"])
         if image is None:
             return {"topic": "", "degraded": True, "reason": "decode_failed"}
-        cache_key = deep_cache_key_for(payload)
+        fingerprint = f"{image.width}x{image.height}:{sha256(image.tobytes()).hexdigest()}"
+        cache_key = deep_cache_key_for(payload, image_fingerprint=fingerprint, question=question)
+        if question is not None:
+            return self._vlm.understand_for_question(image, question, cache_key=cache_key)
         return self._vlm.understand(image, cache_key=cache_key)
 
     def _understand_observation(self, payload: dict, frame: dict | None) -> dict | None:
@@ -359,9 +401,10 @@ class PerceptionPipeline:
 
     def on_content_ready(self, topic: str, payload: dict) -> None:
         payload = dict(payload)
-        self._latest_deep_payload = payload
-        self._fast_worker.submit(self._process_content_ready_fast, topic, payload)
-        self._deep_worker.submit(self._process_content_ready_deep_if_needed, topic, payload)
+        with self._observation_lock:
+            self._latest_observation = payload
+            self._fast_worker.submit(self._process_content_ready_fast, topic, payload)
+            self._deep_worker.submit(self._process_content_ready_deep_if_needed, topic, payload)
 
     def on_focus_changed(self, topic: str, payload: dict) -> None:
         if payload.get("content_ready_deferred"):
@@ -462,33 +505,39 @@ class PerceptionPipeline:
             "frame_id": frame.get("frame_id") if frame else None,
             "hwnd": frame.get("hwnd") if frame else None,
         }
-        return self._safe_text_evidence(payload, frame)
+        return self._safe_text_evidence(payload, frame) or {
+            "text": "", "degraded": True, "reason": "text_unavailable",
+        }
 
-    def understand_screen_deep(self, *, bypass_rate_limit: bool | None = None) -> dict:
+    def understand_screen_deep(
+        self, *, bypass_rate_limit: bool | None = None, question: str | None = None,
+    ) -> dict:
         frame = self._frame_client.get_latest()
         payload = {
             "reason": "user_request",
             "frame_id": frame.get("frame_id") if frame else None,
             "hwnd": frame.get("hwnd") if frame else None,
         }
-        if frame_id_for(payload, frame or {}) is None:
+        frame_id = frame_id_for(payload, frame or {})
+        if frame_id is None:
             return {"topic": "", "degraded": True, "reason": "no_frame"}
         bypass = self._user_bypass_rate_limit if bypass_rate_limit is None else bypass_rate_limit
         if not self._deep_limiter.allow(bypass=bypass):
             return {"topic": "", "degraded": True, "reason": "rate_limited"}
-        context = self._understand_observation_deep(payload, frame)
+        frame_ts = frame.get("ts")
+        payload["source_id"] = f"frame:{payload['hwnd']}:{frame_id}:{frame_ts}"
+        question = (question or "").strip() or None
+        context = self._understand_observation_deep(payload, frame, question=question)
         if context is None:
             return {"topic": "", "degraded": True, "reason": "no_frame"}
-        return context
+        return {**context, "frame_id": frame_id, "hwnd": payload["hwnd"], "frame_ts": frame_ts}
 
     def check_deep_due(self) -> None:
-        payload = self._latest_deep_payload
-        if payload is None:
-            return
-        source_id = source_id_for(payload)
-        if source_id in self._deep_results:
-            return
-        self._deep_worker.submit(self._process_content_ready_deep, Topics.CONTENT_READY, dict(payload))
+        with self._observation_lock:
+            if self._latest_observation is not None:
+                self._deep_worker.submit(
+                    self._process_content_ready_deep, Topics.CONTENT_READY, self._latest_observation,
+                )
 
     def warmup_vlm(self) -> None:
         self._vlm.warmup()
@@ -507,6 +556,8 @@ class PerceptionPipeline:
             self._deep_timer_thread.join(timeout=2.0)
         self._fast_worker.close()
         self._deep_worker.close()
+        self._asr.cancel()
+        self._stt_preview_worker.close()
         self._stt_worker.close()
 
     def _needs_deep(self, evidence: dict) -> bool:

@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from yuki.cognition.brain.decision_contract import (
 from yuki.cognition.brain.local.router import GateRoute, RouterDecision
 from yuki.cognition.brain.proactive_controller import ProactiveController
 from yuki.cognition.context.snapshot import ContextSnapshot
+from yuki.cognition.l2.bridge import DesktopAnalysisUnavailable
 from yuki.logger import get_decision_logger, get_logger
 from yuki.topics import Topics
 
@@ -36,6 +38,31 @@ CRISIS_FALLBACK_REPLY = (
 COGNITION_AWAKE_SERVICE = "cognition.awake"
 COGNITION_CHAT_SERVICE = "cognition.chat"
 SOUL_GET_SERVICE = "soul.get"
+
+
+class _ChatStream:
+    def __init__(self, publish: Callable[[dict], None], request_id: str) -> None:
+        self._publish = publish
+        self._request_id = request_id
+        self.sent_text = False
+
+    def emit(self, text: str) -> None:
+        payload = {"request_id": self._request_id, "text": text}
+        if not text:
+            payload["reset"] = True
+        self._publish(payload)
+        self.sent_text |= bool(text)
+
+
+def _is_older_frame(candidate: dict, current: dict) -> bool:
+    for field in ("frame_ts", "frame_id"):
+        earlier, later = candidate.get(field), current.get(field)
+        if (
+            type(earlier) in (float, int) and type(later) in (float, int)
+            and math.isfinite(earlier) and math.isfinite(later) and earlier != later
+        ):
+            return earlier < later
+    return False
 
 
 class TriggerKind(StrEnum):
@@ -80,11 +107,13 @@ class DecisionHub:
         self._registry = registry
         self._trace_logger = trace_logger or get_decision_logger()
         self._bridge = bridge
-        self._loop = loop or (getattr(bridge, "loop", None) if bridge is not None else None)
+        self._loop = loop or getattr(bridge, "loop", None)
+        self._text_loop = loop or getattr(bridge, "text_loop", self._loop)
         self._local_router = local_router
         self._local_composer = local_composer
         self._local_enabled = local_enabled
         self._decision_lock = threading.Lock()
+        self._desktop_runs: dict[str, tuple[str, Future[dict]]] = {}
         self._probe_lock = threading.Lock()
         self._pending_input_ts = 0.0
         self._transition_enabled = bool(transition_enabled)
@@ -164,10 +193,31 @@ class DecisionHub:
         return self._handle(TriggerKind.AWAKE, "", publish_reply=False)
 
     def handle_chat_request(self, payload: dict) -> dict:
+        request = payload or {}
+        text = str(request.get("text", ""))
+        desktop_analysis = request.get("mode") == "desktop_analysis"
+        if desktop_analysis and request.get("checkpointed") is True:
+            task_id = request.get("task_id")
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("checkpointed desktop analysis requires a task ID")
+            return self._handle_checkpointed_desktop(text, task_id)
+        stream = None
+        if not desktop_analysis and "request_id" in request:
+            request_id = request["request_id"]
+            if (
+                not isinstance(request_id, str) or not 0 < len(request_id) <= 128
+                or not request_id.isprintable() or request_id != request_id.strip()
+            ):
+                raise ValueError("invalid chat request ID")
+            stream = _ChatStream(
+                lambda payload: self._bus.publish(Topics.CHAT_DELTA, payload), request_id
+            )
         return self._handle(
             TriggerKind.UTTERANCE,
-            str((payload or {}).get("text", "")),
+            text,
             publish_reply=False,
+            desktop_analysis=desktop_analysis,
+            stream=stream,
         )
 
     def on_user_utterance(self, topic: str, payload: dict) -> None:
@@ -199,22 +249,70 @@ class DecisionHub:
         *,
         publish_reply: bool,
         voice_ts: float | None = None,
+        desktop_analysis: bool = False,
+        stream: _ChatStream | None = None,
     ) -> dict:
         if trigger == TriggerKind.UTTERANCE:
-            now = self._clock()
-            with self._probe_lock:
-                self._pending_input_ts = max(self._pending_input_ts, now)
-            self._proactive.on_user_utterance(now)
-        with self._decision_lock:
-            result = self._handle_locked(
-                trigger,
-                text,
-                situation,
-                publish_reply=publish_reply,
-                voice_ts=voice_ts,
-            )
+            self._note_utterance()
+        result = self._run_turn(
+            trigger,
+            text,
+            situation,
+            publish_reply=publish_reply,
+            voice_ts=voice_ts,
+            desktop_analysis=desktop_analysis,
+            stream=stream,
+        )
         if trigger == TriggerKind.UTTERANCE:
             self._notify_utterance_observers(text)
+        return result
+
+    def _note_utterance(self) -> None:
+        now = self._clock()
+        with self._probe_lock:
+            self._pending_input_ts = max(self._pending_input_ts, now)
+        self._proactive.on_user_utterance(now)
+
+    def _handle_checkpointed_desktop(self, text: str, task_id: str) -> dict:
+        self._note_utterance()
+        with self._decision_lock:
+            if self._context_wrapper is not None:
+                saved_reply = self._context_wrapper.completed_reply(task_id, text)
+                if saved_reply is not None:
+                    return {
+                        **saved_reply,
+                        "emotion": Emotion.NEUTRAL.value,
+                        "spoke": True,
+                        "reason": "desktop_analysis",
+                    }
+            running = self._desktop_runs.get(task_id)
+            if running is None:
+                future: Future[dict] = Future()
+                self._desktop_runs[task_id] = (text, future)
+            else:
+                running_text, future = running
+                if running_text != text:
+                    raise ValueError("the request already belongs to a different utterance")
+        if running is not None:
+            return dict(future.result())
+
+        try:
+            result = self._run_turn(
+                TriggerKind.UTTERANCE,
+                text,
+                publish_reply=False,
+                desktop_analysis=True,
+                desktop_task_id=task_id,
+            )
+        except BaseException as exc:
+            with self._decision_lock:
+                del self._desktop_runs[task_id]
+                future.set_exception(exc)
+            raise
+        with self._decision_lock:
+            del self._desktop_runs[task_id]
+            future.set_result(dict(result))
+        self._notify_utterance_observers(text)
         return result
 
     def _notify_utterance_observers(self, text: str) -> None:
@@ -224,7 +322,7 @@ class DecisionHub:
             except Exception:
                 logger.warning("utterance observer failed", exc_info=True)
 
-    def _handle_locked(
+    def _run_turn(
         self,
         trigger: TriggerKind,
         text: str,
@@ -232,10 +330,71 @@ class DecisionHub:
         *,
         publish_reply: bool,
         voice_ts: float | None = None,
+        desktop_analysis: bool = False,
+        desktop_task_id: str | None = None,
+        stream: _ChatStream | None = None,
     ) -> dict:
+        with self._decision_lock:
+            user_turn_id, snapshot, effective_situation = self._prepare_turn(
+                trigger, text, situation,
+                publish_reply=publish_reply,
+                voice_ts=voice_ts,
+                desktop_analysis=desktop_analysis,
+                desktop_task_id=desktop_task_id,
+            )
+            if trigger == TriggerKind.UTTERANCE:
+                try:
+                    result = self._handle_utterance(
+                        text,
+                        snapshot,
+                        effective_situation,
+                        publish_reply=publish_reply,
+                        desktop_analysis=desktop_analysis,
+                        desktop_task_id=desktop_task_id,
+                        stream=stream,
+                    )
+                except Exception:
+                    self._mark_response(user_turn_id, "failed")
+                    raise
+            else:
+                result = self._result("", False, reason="silent", route="silent")
+            if result is not None:
+                return self._finish_turn(
+                    trigger, result, user_turn_id, effective_situation,
+                    publish_reply=publish_reply,
+                    desktop_task_id=desktop_task_id,
+                )
+
+        try:
+            result = self._handle_desktop_analysis(text, task_id=desktop_task_id)
+        except Exception:
+            with self._decision_lock:
+                self._mark_response(user_turn_id, "failed")
+            raise
+        with self._decision_lock:
+            return self._finish_turn(
+                trigger, result, user_turn_id, effective_situation,
+                publish_reply=publish_reply,
+                desktop_task_id=desktop_task_id,
+            )
+
+    def _prepare_turn(
+        self,
+        trigger: TriggerKind,
+        text: str,
+        situation: dict | None,
+        *,
+        publish_reply: bool,
+        voice_ts: float | None,
+        desktop_analysis: bool,
+        desktop_task_id: str | None,
+    ) -> tuple[int | None, ContextSnapshot, dict | None]:
         user_turn_id = None
         if self._context_wrapper is not None and trigger == TriggerKind.UTTERANCE:
-            user_turn_id = self._context_wrapper.add_user(text)
+            if desktop_task_id is None:
+                user_turn_id = self._context_wrapper.add_user(text)
+            else:
+                user_turn_id = self._context_wrapper.add_user(text, request_id=desktop_task_id)
             if publish_reply and user_turn_id is not None:
                 self._bus.publish(
                     Topics.VOICE_TURN,
@@ -256,6 +415,7 @@ class DecisionHub:
                 snapshot = self._projector.build(
                     self._context_wrapper,
                     exclude_turn_id=user_turn_id,
+                    query=None if desktop_analysis else text,
                 )
         effective_situation = situation
         if effective_situation is None:
@@ -264,21 +424,18 @@ class DecisionHub:
             )
         if snapshot is None:
             snapshot = ContextSnapshot(situation=effective_situation)
+        return user_turn_id, snapshot, effective_situation
 
-        if trigger == TriggerKind.UTTERANCE:
-            try:
-                result = self._handle_utterance(
-                    text,
-                    snapshot,
-                    effective_situation,
-                    publish_reply=publish_reply,
-                )
-            except Exception:
-                self._mark_response(user_turn_id, "failed")
-                raise
-        else:
-            result = self._result("", False, reason="silent", route="silent")
-
+    def _finish_turn(
+        self,
+        trigger: TriggerKind,
+        result: dict,
+        user_turn_id: int | None,
+        effective_situation: dict | None,
+        *,
+        publish_reply: bool,
+        desktop_task_id: str | None,
+    ) -> dict:
         rendered = result["rendered"]
         spoke = result["spoke"]
         emotion = result["emotion"]
@@ -292,7 +449,11 @@ class DecisionHub:
         if self._context_wrapper is not None:
             if spoke:
                 try:
-                    if user_turn_id is None:
+                    if desktop_task_id is not None:
+                        agent_turn_id = self._context_wrapper.add_agent(
+                            rendered, reply_to_turn_id=user_turn_id, at=reply_ts,
+                        )
+                    elif user_turn_id is None:
                         agent_turn_id = self._context_wrapper.add_agent(rendered)
                     else:
                         agent_turn_id = self._context_wrapper.add_agent(
@@ -304,6 +465,8 @@ class DecisionHub:
                     raise
             elif trigger == TriggerKind.UTTERANCE and result["reason"] == "interrupted":
                 self._mark_response(user_turn_id, "interrupted")
+            elif desktop_task_id is not None:
+                self._mark_response(user_turn_id, "failed")
 
         if spoke and publish_reply:
             if agent_turn_id is not None:
@@ -388,7 +551,10 @@ class DecisionHub:
         situation: dict | None,
         *,
         publish_reply: bool,
-    ) -> dict:
+        desktop_analysis: bool = False,
+        desktop_task_id: str | None = None,
+        stream: _ChatStream | None = None,
+    ) -> dict | None:
         decision = None
         if self._local_enabled and self._local_router is not None:
             decision = self._local_router.route(text, snapshot=snapshot, situation=situation)
@@ -410,12 +576,19 @@ class DecisionHub:
                 reply_id=cloud["reply_id"],
             )
 
+        if desktop_analysis:
+            # Run checkpointed desktop work after releasing the decision lock.
+            if desktop_task_id is not None:
+                return None
+            return self._handle_desktop_analysis(text, task_id=None)
+
         if decision is None:
             return self._cloud_or_notice(
                 text,
                 snapshot,
                 reason="cloud",
                 publish_reply=publish_reply,
+                stream=stream,
             )
 
         if decision.route == GateRoute.CLOUD:
@@ -426,13 +599,35 @@ class DecisionHub:
                 reason="cloud",
                 emotion=decision.emotion,
                 publish_reply=publish_reply,
+                stream=stream,
             )
         return self._dispatch_local(
             text,
             snapshot,
             decision,
             publish_reply=publish_reply,
+            stream=stream,
         )
+
+    def _handle_desktop_analysis(self, text: str, *, task_id: str | None) -> dict:
+        reason = "desktop_analysis"
+        if not text.strip():
+            reply = "请告诉我你想分析屏幕上的什么。"
+        elif self._bridge is None:
+            reply = "桌面分析需要启用云端模型。"
+            reason = "desktop_analysis_unavailable"
+        else:
+            try:
+                reply = self._bridge.analyze_desktop(text.strip(), task_id=task_id)
+            except DesktopAnalysisUnavailable as exc:
+                reply = str(exc)
+                reason = "desktop_analysis_unavailable"
+            except Exception:
+                logger.warning("desktop analysis failed", exc_info=True)
+                reply = "这次桌面分析未能完成，请稍后再试。"
+                reason = "desktop_analysis_failed"
+        spoke = task_id is None or reason == "desktop_analysis"
+        return self._result(reply, spoke, reason=reason, route=GateRoute.CLOUD)
 
     def _dispatch_local(
         self,
@@ -441,6 +636,7 @@ class DecisionHub:
         decision: RouterDecision,
         *,
         publish_reply: bool,
+        stream: _ChatStream | None = None,
     ) -> dict:
         if self._local_composer is None:
             return self._cloud_or_notice(
@@ -450,10 +646,23 @@ class DecisionHub:
                 reason="chat_local_failed",
                 emotion=decision.emotion,
                 publish_reply=publish_reply,
+                stream=stream,
             )
         try:
-            rendered = self._local_composer.generate(text, snapshot=snapshot, memory=self._memory)
-        except Exception:
+            generate_stream = getattr(self._local_composer, "generate_stream", None)
+            if stream is not None and callable(generate_stream):
+                parts: list[str] = []
+                for delta in generate_stream(text, snapshot=snapshot, memory=self._memory):
+                    visible = delta if parts else delta.lstrip()
+                    if visible:
+                        stream.emit(visible)
+                        parts.append(visible)
+                rendered = "".join(parts).rstrip()
+            else:
+                rendered = self._local_composer.generate(text, snapshot=snapshot, memory=self._memory)
+        except Exception as exc:
+            if stream is not None and stream.sent_text:
+                raise RuntimeError("文本回复生成中断。") from exc
             logger.warning("local reply failed, falling back to cloud", exc_info=True)
             return self._cloud_or_notice(
                 text,
@@ -462,6 +671,7 @@ class DecisionHub:
                 reason="chat_local_failed",
                 emotion=decision.emotion,
                 publish_reply=publish_reply,
+                stream=stream,
             )
         if not rendered:
             return self._cloud_or_notice(
@@ -471,6 +681,7 @@ class DecisionHub:
                 reason="chat_local_empty",
                 emotion=decision.emotion,
                 publish_reply=publish_reply,
+                stream=stream,
             )
         return self._result(
             rendered,
@@ -489,8 +700,9 @@ class DecisionHub:
         reason: str,
         emotion: str = "neutral",
         publish_reply: bool = True,
+        stream: _ChatStream | None = None,
     ) -> dict:
-        cloud = self._call_cloud(text, snapshot, publish_reply=publish_reply)
+        cloud = self._call_cloud(text, snapshot, publish_reply=publish_reply, stream=stream)
         if cloud["interrupted"]:
             return self._result(
                 "",
@@ -500,6 +712,8 @@ class DecisionHub:
                 reply_id=cloud["reply_id"],
             )
         if cloud["failed"] or not cloud["spoke"]:
+            if stream is not None and stream.sent_text:
+                raise RuntimeError("文本回复生成中断。")
             return self._result(
                 L2_UNAVAILABLE_NOTICE,
                 True,
@@ -524,13 +738,17 @@ class DecisionHub:
         *,
         crisis: bool = False,
         publish_reply: bool,
+        stream: _ChatStream | None = None,
     ) -> dict:
-        if self._loop is not None:
+        loop = self._loop if publish_reply else self._text_loop
+        if loop is not None:
             return self._run_cloud_loop(
+                loop,
                 text,
                 snapshot,
                 crisis=crisis,
                 publish_reply=publish_reply,
+                stream=stream,
             )
         rendered, spoke, failed = self._try_cloud(text, snapshot)
         return {
@@ -543,11 +761,13 @@ class DecisionHub:
 
     def _run_cloud_loop(
         self,
+        loop,
         text: str,
         snapshot: ContextSnapshot,
         *,
         crisis: bool = False,
         publish_reply: bool,
+        stream: _ChatStream | None = None,
     ) -> dict:
         reply_id = uuid.uuid4().hex
         started = self._clock()
@@ -572,7 +792,7 @@ class DecisionHub:
                 return self._pending_input_ts > started
 
         try:
-            result = self._loop.run(
+            result = loop.run(
                 text,
                 snapshot,
                 self._memory,
@@ -581,6 +801,7 @@ class DecisionHub:
                     on_transition if publish_reply and self._transition_enabled else None
                 ),
                 interrupt_check=interrupt_check if publish_reply else None,
+                **({"on_delta": stream.emit} if stream is not None else {}),
             )
         except Exception:
             logger.warning("agent loop failed", exc_info=True)
@@ -670,7 +891,12 @@ class DecisionHub:
         if (
             deep is not None
             and not deep.get("degraded")
-            and (fast is None or deep.get("source_id") == fast.get("source_id"))
+            and (
+                fast is None or (
+                    deep.get("source_id") == fast.get("source_id")
+                    and not _is_older_frame(deep, fast)
+                )
+            )
         ):
             return dict(deep)
         if fast is not None:

@@ -1,9 +1,11 @@
+from collections.abc import Iterator
 from contextlib import nullcontext
 
 from yuki.cognition.brain.persona import DEFAULT_BASE_PROMPT
 from yuki.cognition.call_tracker import CallTracker
+from yuki.cognition.context.budget import RequestBudget
+from yuki.cognition.context.prompt import dialogue_text
 from yuki.cognition.context.snapshot import ContextSnapshot
-from yuki.cognition.l2.view import estimate_tokens
 from yuki.memory.privacy import MemoryAccess, MemoryPurpose
 
 
@@ -19,62 +21,33 @@ class LocalViewBuilder:
         self._verbatim_turns = verbatim_turns
         self._memory_top_k = memory_top_k
 
-    def build(self, snapshot: ContextSnapshot | None, memory, utterance: str) -> str:
-        snapshot = snapshot or ContextSnapshot()
-        parts = []
-        utterance_line = self._fit_required("用户：", (utterance or "")[:1200])
-        used = estimate_tokens(utterance_line)
+    @property
+    def max_tokens(self) -> int:
+        return self._max_tokens
 
-        def add(label: str, text: str) -> None:
-            nonlocal used
-            if not text:
-                return
-            line = f"{label}{text}"
-            tokens = estimate_tokens(line)
-            if used + tokens <= self._max_tokens:
-                parts.append(line)
-                used += tokens
-
-        situation = snapshot.situation or {}
-        if situation:
-            bits = [situation.get("topic", ""), situation.get("summary", "")]
-            bits.extend(situation.get("key_points") or [])
-            add("当前情境：", " ".join(str(bit) for bit in bits if bit)[:1000])
-
-        for summary in snapshot.summaries:
-            add("（摘要）", str(summary))
-
-        for turn in snapshot.fallback_turns:
-            add(
-                f"（历史原文）[{turn.get('kind', 'turn')}] ",
-                str(turn.get("content", ""))[:1200],
-            )
-
-        for turn in list(snapshot.recent_turns or ())[: self._verbatim_turns]:
-            content = str(turn.get("content", ""))
-            add(f"[{turn.get('kind', 'turn')}] ", content[:1200])
-
-        for turn in list(snapshot.recent_turns or ())[self._verbatim_turns :]:
-            content = str(turn.get("content", ""))
-            add(f"[{turn.get('kind', 'turn')}] ", content[:1200])
-
-        for memory_item in self._memories(memory, utterance):
-            add("- 记忆：", str(memory_item.get("content", ""))[:800])
-
-        parts.append(utterance_line)
-        return "\n".join(part for part in parts if part)
-
-    def _fit_required(self, label: str, text: str) -> str:
-        line = f"{label}{text}"
-        if estimate_tokens(line) <= self._max_tokens:
-            return line
-        max_chars = max(1, int(self._max_tokens * 1.5) - len(label))
-        clipped = text[:max_chars]
-        line = f"{label}{clipped}"
-        while clipped and estimate_tokens(line) > self._max_tokens:
-            clipped = clipped[:-1]
-            line = f"{label}{clipped}"
-        return line
+    def build(
+        self,
+        snapshot: ContextSnapshot | None,
+        memory,
+        utterance: str,
+        *,
+        max_content_chars: int | None = None,
+    ) -> str:
+        allowance = self._max_tokens * 3 // 2
+        if max_content_chars is not None:
+            allowance = min(allowance, max_content_chars)
+        return dialogue_text(
+            snapshot or ContextSnapshot(),
+            utterance=utterance or "",
+            user_label="用户：",
+            max_chars=allowance,
+            verbatim_turns=self._verbatim_turns,
+            situation_chars=1000,
+            memories=(
+                f"- 记忆：{str(item.get('content', ''))[:800]}"
+                for item in self._memories(memory, utterance)
+            ),
+        )
 
     def _memories(self, memory, utterance: str) -> list[dict]:
         if memory is None:
@@ -123,17 +96,45 @@ class LocalComposer:
         self._system = text
 
     def generate(self, utterance: str, snapshot=None, memory=None) -> str:
-        view = self._view_builder.build(snapshot, memory, utterance)
+        messages = self._messages(utterance, snapshot, memory)
+        if messages is None:
+            return ""
         with self._model_call_tracker():
             reply = self._model.generate(
-                [
-                    {"role": "system", "content": self._system},
-                    {"role": "user", "content": view},
-                ],
+                messages,
                 max_new_tokens=self._reply_max_tokens,
                 timeout_ms=self._timeout_ms,
             )
         return (reply or "").strip()
+
+    def generate_stream(self, utterance: str, snapshot=None, memory=None) -> Iterator[str]:
+        stream = getattr(self._model, "generate_stream", None)
+        if not callable(stream):
+            if reply := self.generate(utterance, snapshot, memory):
+                yield reply
+            return
+        messages = self._messages(utterance, snapshot, memory)
+        if messages is not None:
+            with self._model_call_tracker():
+                yield from stream(
+                    messages,
+                    max_new_tokens=self._reply_max_tokens,
+                    timeout_ms=self._timeout_ms,
+                )
+
+    def _messages(self, utterance: str, snapshot, memory) -> list[dict] | None:
+        budget = RequestBudget(self._view_builder.max_tokens, self._reply_max_tokens)
+        messages = [
+            {"role": "system", "content": self._system},
+            {"role": "user", "content": ""},
+        ]
+        available = budget.remaining_chars(messages)
+        if available <= len("用户："):
+            return None
+        messages[1]["content"] = self._view_builder.build(
+            snapshot, memory, utterance, max_content_chars=available
+        )
+        return messages
 
     def _model_call_tracker(self):
         if self._model_registry is None:

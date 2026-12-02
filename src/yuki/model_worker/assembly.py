@@ -16,9 +16,11 @@ from yuki.model_worker.manager import ModelManager
 from yuki.model_worker.operations import ModelOperationStore
 from yuki.model_worker.scheduler import ModelInferenceScheduler
 from yuki.model_worker.services import (
+    LocalChatJobStore,
     TtsJobStore,
     operation_handler,
     register_inference_services,
+    register_local_chat_stream_services,
     register_management_services,
 )
 from yuki.runtime_bus import RuntimeBusProtocol
@@ -42,8 +44,10 @@ class ModelWorkerRuntime:
     scheduler: ModelInferenceScheduler
     operations: ModelOperationStore
     tts_jobs: TtsJobStore | None
+    local_chat_jobs: LocalChatJobStore
 
     def close(self) -> None:
+        self.local_chat_jobs.close()
         if self.tts_jobs is not None:
             self.tts_jobs.close()
         self.operations.close()
@@ -161,6 +165,9 @@ def assemble_model_worker(
         scheduler,
         oom_retry=config.models.oom_retry,
     )
+    local_chat_jobs = register_local_chat_stream_services(
+        bus, manager, scheduler, oom_retry=config.models.oom_retry
+    )
     manager.start_maintenance()
 
     for name, policy in config.models.policies.items():
@@ -171,7 +178,7 @@ def assemble_model_worker(
                 model=name,
                 reason="startup_warmup",
             )
-    return ModelWorkerRuntime(manager, scheduler, operations, tts_jobs)
+    return ModelWorkerRuntime(manager, scheduler, operations, tts_jobs, local_chat_jobs)
 
 
 def _register_model(

@@ -2,6 +2,7 @@ import math
 import sqlite3
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
 
@@ -17,7 +18,8 @@ from yuki.cognition.brain.local.router import GateRoute, RouterDecision
 from yuki.cognition.context.snapshot import ContextProjector, ContextSnapshot
 from yuki.cognition.context.store import ThreadTurnStore
 from yuki.cognition.context.working import WorkingContext
-from yuki.cognition.l2.client import CloudError
+from yuki.cognition.l2.bridge import CloudBridge
+from yuki.cognition.l2.client import CloudClient, CloudError
 from yuki.config import Config
 from yuki.functions.registry import FunctionRegistry
 from yuki.memory.manager import MemoryManager
@@ -136,8 +138,89 @@ def test_chat_request_does_not_publish_reply(tmp_path):
     assert result["spoke"] is True
     assert result["emotion"] == "neutral"
     assert _reply_text(bus) is None
-    assert all(topic != Topics.VOICE_TURN for topic, _ in bus.published)
+    assert all(topic not in {Topics.VOICE_TURN, Topics.CHAT_DELTA} for topic, _ in bus.published)
     memory.close()
+
+
+def test_text_chat_streams_local_reply_and_persists_it_once(tmp_path):
+    bus = FakeBus()
+    context = WorkingContext(ThreadTurnStore(tmp_path / "thread.db"))
+
+    class Composer:
+        def generate_stream(self, _utterance, *, snapshot, memory):
+            yield "你好"
+            assert bus.published[-1] == (Topics.CHAT_DELTA, {"request_id": "chat-1", "text": "你好"})
+            assert [item["role"] for item in context.items()] == ["user"]
+            yield "，很高兴见到你。"
+
+    hub = DecisionHub(
+        bus, context=context, local_enabled=True,
+        local_router=FakeRouter(RouterDecision(GateRoute.LOCAL, 1.0)),
+        local_composer=Composer(),
+    )
+    try:
+        final = hub.handle_chat_request({"text": "打个招呼", "request_id": "chat-1"})
+
+        assert final["text"] == "你好，很高兴见到你。"
+        assert [
+            payload["text"] for topic, payload in bus.published if topic == Topics.CHAT_DELTA
+        ] == ["你好", "，很高兴见到你。"]
+        assert [item["content"] for item in context.items()] == [final["text"], "打个招呼"]
+        assert all(topic not in {Topics.VOICE_TURN, Topics.REPLY} for topic, _ in bus.published)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("request_id", ["", "  chat-1", "chat\n1", "x" * 129, None])
+def test_text_chat_rejects_invalid_stream_request_id(request_id):
+    bus = FakeBus()
+    hub = DecisionHub(bus)
+
+    with pytest.raises(ValueError, match="invalid chat request ID"):
+        hub.handle_chat_request({"text": "你好", "request_id": request_id})
+    assert bus.published == []
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_partial_chat_stream_marks_turn_failed_without_fallback(tmp_path, local):
+    bus = FakeBus()
+    context = WorkingContext(ThreadTurnStore(tmp_path / "thread.db"))
+    cloud_calls = []
+
+    class Composer:
+        def generate_stream(self, _utterance, *, snapshot, memory):
+            yield "这条回复还没说完"
+            raise TimeoutError("test local timeout")
+
+    def stream_post(_url, _headers, _payload, _timeout):
+        cloud_calls.append("stream")
+        yield {"choices": [{"index": 0, "delta": {"content": "这条回复还没说完"}}]}
+        raise TimeoutError("test cloud timeout")
+
+    def unexpected_legacy(*_args):
+        pytest.fail("partial output must not make the loop retry through legacy chat")
+
+    client = CloudClient(
+        "https://api.example.com/v1", "test", post=unexpected_legacy, stream_post=stream_post
+    )
+    hub = DecisionHub(
+        bus, context=context, bridge=CloudBridge(client), local_enabled=local,
+        local_router=FakeRouter(RouterDecision(GateRoute.LOCAL, 1.0)),
+        local_composer=Composer(),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="文本回复生成中断"):
+            hub.handle_chat_request({"text": "继续", "request_id": "chat-2"})
+
+        [turn] = list(context.items())
+        assert turn["role"] == "user"
+        assert turn["response_state"] == "failed"
+        assert bus.published == [
+            (Topics.CHAT_DELTA, {"request_id": "chat-2", "text": "这条回复还没说完"}),
+        ]
+        assert cloud_calls == ([] if local else ["stream"])
+    finally:
+        context.close()
 
 
 def test_chat_request_is_not_interrupted_by_voice_probe(tmp_path):
@@ -156,6 +239,276 @@ def test_chat_request_is_not_interrupted_by_voice_probe(tmp_path):
     assert result["text"] == "cloud reply"
     assert _reply_text(bus) is None
     memory.close()
+
+
+def test_cloud_bridge_uses_separate_executors_for_chat_and_voice(tmp_path):
+    bus = FakeBus()
+    memory = MemoryManager(MemoryStore(tmp_path / "m.db"))
+    bridge = FakeBridge()
+    bridge.loop = FakeLoop(transition="语音过渡")
+    bridge.text_loop = FakeLoop(
+        result={"text": "文字回复", "steps": 1, "interrupted": False, "failed": False},
+    )
+    hub = build_brain(bus, memory=memory, bridge=bridge, config=Config())
+
+    chat = hub.handle_chat_request({"text": "桌面聊天请求"})
+
+    assert chat["text"] == "文字回复"
+    assert [call["utterance"] for call in bridge.text_loop.calls] == ["桌面聊天请求"]
+    assert bridge.text_loop.calls[0]["on_transition"] is None
+    assert bridge.text_loop.calls[0]["interrupt_check"] is None
+    assert bridge.loop.calls == []
+    assert _reply_text(bus) is None
+
+    hub.on_user_utterance(Topics.USER_UTTERANCE, {"text": "语音输入", "ts": time.time()})
+
+    assert [call["utterance"] for call in bridge.loop.calls] == ["语音输入"]
+    assert bridge.loop.calls[0]["interrupt_check"] is not None
+    assert len(bridge.text_loop.calls) == 1
+    replies = [payload for topic, payload in bus.published if topic == Topics.REPLY]
+    assert [payload["kind"] for payload in replies] == ["transition", "final"]
+    assert replies[0]["reply_id"] == replies[1]["reply_id"]
+    memory.close()
+
+
+def test_ordinary_reply_can_recover_a_cited_turn_from_an_older_segment(tmp_path):
+    store = ThreadTurnStore(tmp_path / "thread.db", segment_max_turns=2)
+    context = WorkingContext(store)
+    try:
+        source = store.add_user("ERR_CONFIG_42 表示部署目录里的配置缺失。", at=1)
+        store.add_agent("我记下这个原因。", at=2, reply_to_turn_id=source)
+        job = store.claim_segment_summary(at=3)
+        assert job is not None
+        store.complete_segment_summary(
+            job.segment_id, "讨论过 ERR_CONFIG_42。", model="probe", prompt_version="v2",
+            attempt=job.attempt, evidence_turn_ids=(source,),
+        )
+        recent = store.add_user("我们还聊了别的话题。", at=4)
+        store.add_agent("是的。", at=5, reply_to_turn_id=recent)
+
+        class Cloud:
+            def chat(self, messages, tools=None, timeout_s=None, *, max_tokens=None):
+                prompt = messages[-1]["content"]
+                assert f"Turn {source}" in prompt
+                assert "部署目录里的配置缺失" in prompt
+                return {"choices": [{"message": {"content": "之前的原因是配置缺失。"}}]}
+
+        hub = DecisionHub(
+            FakeBus(), bridge=CloudBridge(Cloud()), context=context,
+            projector=ContextProjector(max_turns=2),
+        )
+
+        result = hub.handle_chat_request({"text": "上次说的「ERR_CONFIG_42」是什么意思？"})
+
+        assert result["text"] == "之前的原因是配置缺失。"
+    finally:
+        context.close()
+
+
+def test_desktop_analysis_runs_through_bridge_and_persists_text_reply(tmp_path):
+    pytest.importorskip("langgraph")
+    calls = []
+
+    class Cloud:
+        def chat(self, messages, tools=None, timeout_s=None, *, max_tokens=None):
+            assert tools is None
+            assert max_tokens > 0
+            assert "Build failed because the config file is missing" in messages[-1]["content"]
+            calls.append(timeout_s)
+            return {"choices": [{"message": {"content": "先检查配置文件路径。"}}]}
+
+    registry = FunctionRegistry()
+
+    @registry.tool("text.extract", description="test screen evidence")
+    def extract(_):
+        return {"text": "Build failed because the config file is missing", "confidence": 0.95}
+
+    context = WorkingContext(ThreadTurnStore(tmp_path / "thread.db"))
+    bus = FakeBus()
+    composer = FakeComposer()
+    hub = DecisionHub(
+        bus,
+        bridge=CloudBridge(Cloud(), registry),
+        context=context,
+        local_enabled=True,
+        local_router=FakeRouter(RouterDecision(GateRoute.LOCAL, 1.0)),
+        local_composer=composer,
+    )
+
+    try:
+        result = hub.handle_chat_request({"text": "这个错误怎么解决？", "mode": "desktop_analysis"})
+
+        assert result["reason"] == "desktop_analysis"
+        assert result["text"] == "先检查配置文件路径。"
+        assert [turn["content"] for turn in hub.history_turns(2)["turns"]] == [
+            "先检查配置文件路径。", "这个错误怎么解决？",
+        ]
+        assert len(calls) == 1
+        assert 0 < calls[0] <= 15
+        assert composer.calls == []
+        assert _reply_text(bus) is None
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("task", [{}, {"checkpointed": True, "task_id": "desktop-task"}])
+def test_desktop_analysis_respects_existing_crisis_route(task):
+    loop = FakeLoop()
+    hub = DecisionHub(
+        FakeBus(),
+        loop=loop,
+        local_enabled=True,
+        local_router=FakeRouter(RouterDecision(GateRoute.CLOUD, 1.0, crisis=True)),
+    )
+
+    result = hub.handle_chat_request({"text": "需要帮助", "mode": "desktop_analysis", **task})
+
+    assert result["reason"] == "crisis"
+    assert loop.calls[0]["crisis"] is True
+
+
+def test_desktop_analysis_reports_when_cloud_is_disabled():
+    hub = DecisionHub(FakeBus())
+
+    result = hub.handle_chat_request({"text": "分析这个页面", "mode": "desktop_analysis"})
+
+    assert result["reason"] == "desktop_analysis_unavailable"
+    assert "启用云端模型" in result["text"]
+
+
+def test_checkpointed_desktop_analysis_resumes_and_persists_one_reply(tmp_path):
+    pytest.importorskip("langgraph.checkpoint.sqlite")
+    screen_reads = []
+    registry = FunctionRegistry()
+
+    @registry.tool("text.extract", description="test screen evidence")
+    def extract(_):
+        screen_reads.append("screen")
+        return {"text": "The build is waiting for a required settings file", "confidence": 0.95}
+
+    class Cloud:
+        def __init__(self, failing):
+            self.failing = failing
+            self.calls = 0
+
+        def chat(self, messages, *, timeout_s=None, max_tokens=None):
+            self.calls += 1
+            if self.failing:
+                raise CloudError("simulated disconnect before synthesis completed")
+            assert "required settings file" in messages[-1]["content"]
+            return {"choices": [{"message": {"content": "检查设置文件。"}}]}
+
+    checkpoint_path = str(tmp_path / "desktop.db")
+    history_path = tmp_path / "thread.db"
+    payload = {
+        "text": "这个错误怎么解决？",
+        "mode": "desktop_analysis",
+        "task_id": "durable-task",
+        "checkpointed": True,
+    }
+
+    first_context = WorkingContext(ThreadTurnStore(history_path))
+    first_model = Cloud(failing=True)
+    first_hub = DecisionHub(
+        FakeBus(),
+        bridge=CloudBridge(first_model, registry, desktop_checkpoint_path=checkpoint_path),
+        context=first_context,
+    )
+    try:
+        failed = first_hub.handle_chat_request(payload)
+        assert failed["reason"] == "desktop_analysis_failed"
+        assert not failed["spoke"]
+        assert [turn["role"] for turn in first_context.items()] == ["user"]
+    finally:
+        first_context.close()
+
+    recovered_context = WorkingContext(ThreadTurnStore(history_path))
+    recovered_model = Cloud(failing=False)
+    recovered_hub = DecisionHub(
+        FakeBus(),
+        bridge=CloudBridge(recovered_model, registry, desktop_checkpoint_path=checkpoint_path),
+        context=recovered_context,
+    )
+    try:
+        completed = recovered_hub.handle_chat_request(payload)
+        repeated = recovered_hub.handle_chat_request(payload)
+
+        assert completed["text"] == "检查设置文件。"
+        assert completed["user_turn_id"] == failed["user_turn_id"]
+        assert repeated == completed
+        assert [turn["role"] for turn in recovered_context.items()] == ["agent", "user"]
+        assert recovered_context.items()[-1]["response_state"] == "completed"
+        assert screen_reads == ["screen"]
+        assert first_model.calls == recovered_model.calls == 1
+    finally:
+        recovered_context.close()
+
+
+def test_checkpointed_desktop_analysis_allows_chat_and_shares_in_flight_result(
+    tmp_path, monkeypatch,
+):
+    desktop_started = threading.Event()
+    duplicate_waiting = threading.Event()
+    release_desktop = threading.Event()
+    desktop_calls = []
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            duplicate_waiting.set()
+            return super().result(timeout=timeout)
+
+    class Bridge(FakeBridge):
+        def analyze_desktop(self, text, *, task_id):
+            desktop_calls.append((text, task_id))
+            desktop_started.set()
+            assert release_desktop.wait(5)
+            return "桌面回复"
+
+    monkeypatch.setattr("yuki.cognition.brain.hub.Future", ObservedFuture)
+    context = WorkingContext(ThreadTurnStore(tmp_path / "thread.db"))
+    bus = FakeBus()
+    hub = DecisionHub(bus, bridge=Bridge("普通回复"), context=context)
+    task = {
+        "text": "检查当前屏幕", "mode": "desktop_analysis",
+        "task_id": "desktop-task", "checkpointed": True,
+    }
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            desktop = pool.submit(hub.handle_chat_request, task)
+            try:
+                assert desktop_started.wait(2)
+                duplicate = pool.submit(hub.handle_chat_request, task)
+                assert duplicate_waiting.wait(2)
+                with pytest.raises(ValueError, match="different utterance"):
+                    hub.handle_chat_request({**task, "text": "这是另一个问题"})
+
+                chat = pool.submit(hub.handle_chat_request, {"text": "普通对话"})
+                reply = chat.result(timeout=2)
+                assert reply["text"] == "普通回复"
+                voice = pool.submit(hub.on_user_utterance, Topics.USER_UTTERANCE, {"text": "语音对话"})
+                voice.result(timeout=2)
+                assert not desktop.done() and not duplicate.done()
+                assert [turn["content"] for turn in hub.history_turns()["turns"]] == [
+                    "普通回复", "语音对话", "普通回复", "普通对话", task["text"],
+                ]
+            finally:
+                release_desktop.set()
+
+            result = desktop.result(timeout=2)
+            assert duplicate.result(timeout=2) == result
+
+        assert result["text"] == "桌面回复"
+        assert hub.handle_chat_request(task) == result
+        assert desktop_calls == [(task["text"], task["task_id"])]
+        assert [payload["text"] for topic, payload in bus.published if topic == Topics.REPLY] == [
+            "普通回复",
+        ]
+        turns = {turn["id"]: turn for turn in context.items()}
+        for answer in (result, reply):
+            assert turns[answer["agent_turn_id"]]["reply_to_turn_id"] == answer["user_turn_id"]
+            assert turns[answer["user_turn_id"]]["response_state"] == "completed"
+    finally:
+        context.close()
 
 
 def test_non_finite_voice_probe_is_ignored_instead_of_poisoning_future_loops(tmp_path):
@@ -706,6 +1059,20 @@ def test_select_situation_prefers_deep_for_same_source(tmp_path):
     )
     assert hub._context["topic"] == "deep"
     memory.close()
+
+
+def test_select_situation_does_not_replace_newer_fast_with_old_deep():
+    hub = DecisionHub(FakeBus())
+    hub.on_situation_update(Topics.SITUATION_UPDATE, {
+        "layer": "deep", "source_id": "same-page", "frame_id": 9,
+        "frame_ts": 100.0, "topic": "older content",
+    })
+    hub.on_situation_update(Topics.SITUATION_UPDATE, {
+        "layer": "fast", "source_id": "same-page", "frame_id": 9,
+        "frame_ts": 200.0, "topic": "latest content",
+    })
+
+    assert hub._context["topic"] == "latest content"
 
 
 def test_single_turn_writer_no_double_write(tmp_path):

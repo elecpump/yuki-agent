@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+from pydantic import BaseModel, Field
+
 from yuki.functions.registry import FunctionRegistry, RateLimit
 from yuki.functions.screen import ScreenQueryPort
 from yuki.perception.system_monitor import ForegroundProbe
 
 VISION_UNDERSTAND_LIMIT = RateLimit(max_calls=3, window_seconds=60.0)
+
+
+class _VisionParams(BaseModel):
+    question: str | None = Field(
+        default=None, description="Optional question to ground in the current screenshot."
+    )
 
 
 def register_perception_tools(
@@ -63,9 +71,12 @@ def register_perception_tools(
         @registry.tool(
             "vision.understand",
             description="Run deep visual understanding for the current screen.",
-            params=None,
+            params=_VisionParams,
             cost="heavy",
             rate_limit=VISION_UNDERSTAND_LIMIT,
         )
-        def _vision_understand(params=None):
+        def _vision_understand(params: _VisionParams) -> dict:
+            question = (params.question or "").strip()
+            if question:
+                return screen.understand_screen_deep(bypass_rate_limit=True, question=question)
             return screen.understand_screen_deep(bypass_rate_limit=True)

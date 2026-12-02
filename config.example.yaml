@@ -111,6 +111,7 @@ stt:
   use_itn: true
   warmup: true
   retry_window_s: 60.0
+  partial_interval_ms: 1000  # 每隔这么多毫秒的语音刷新临时字幕，设为 0 可关闭
   vad:
     model: fsmn-vad
     vad_interval_ms: 400
@@ -133,6 +134,8 @@ cloud:
   timeout_s: 10.0
   max_turns: 3  # deprecated: agent_loop.max_steps takes precedence
 agent_loop:
+  text_backend: native  # langgraph 用于路由到云端的文本对话，需安装 langgraph extra
+  desktop_checkpoint_path: data/desktop_workflows.db
   max_steps: 3
   max_duration_s: 15.0
   transition_enabled: true

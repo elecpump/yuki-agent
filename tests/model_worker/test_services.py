@@ -15,6 +15,7 @@ from yuki.model_worker.services import (
     TtsJobStore,
     operation_handler,
     register_inference_services,
+    register_local_chat_stream_services,
     register_management_services,
 )
 
@@ -262,6 +263,104 @@ def test_inference_services_decode_payloads_and_tts_replays_unacked_chunk():
     finally:
         if jobs is not None:
             jobs.close()
+        scheduler.close()
+
+
+@pytest.mark.parametrize("service", ("model/vlm_understand", "model/vlm_understand_question"))
+def test_expired_vlm_request_skips_decoding_and_inference(service):
+    bus = FakeBus()
+    scheduler = ModelInferenceScheduler()
+    register_inference_services(bus, ModelManager(), scheduler)
+    try:
+        result = bus.services[service]({"deadline_monotonic_s": 0, "image_png_b64": "invalid"})
+        assert result["context"]["degraded"] is True
+        assert result["context"]["reason"] == "inference_deadline_exceeded"
+    finally:
+        scheduler.close()
+
+
+def test_vlm_timeout_releases_responder_without_running_queued_model():
+    bus = FakeBus()
+    manager = ModelManager(vram_safety_margin_mb=0)
+    vlm_ran = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    scheduler = ModelInferenceScheduler()
+
+    class TrackingVlm(FakeVlm):
+        def understand(self, image, cache_key=None):
+            vlm_ran.set()
+            return super().understand(image, cache_key)
+
+    def block():
+        started.set()
+        release.wait(2.0)
+
+    _register(manager, "vlm", TrackingVlm(), 30)
+    register_inference_services(bus, manager, scheduler)
+    try:
+        active = scheduler.submit(block)
+        assert started.wait(1.0)
+        result = bus.services["model/vlm_understand"](
+            {"image_png_b64": _png_b64(), "deadline_monotonic_s": time.monotonic() + 0.25}
+        )
+        assert result["context"]["degraded"] is True
+        assert result["context"]["reason"] == "inference_deadline_exceeded"
+        assert not active.done()
+        release.set()
+        scheduler.submit(lambda: None, lane="background", priority=0).result(timeout=1.0)
+        assert manager.get_loaded_models() == []
+        assert not vlm_ran.is_set()
+    finally:
+        release.set()
+        scheduler.close()
+
+
+def test_expired_partial_stt_returns_empty_before_decoding():
+    bus = FakeBus()
+    scheduler = ModelInferenceScheduler()
+    register_inference_services(bus, ModelManager(), scheduler)
+    try:
+        assert bus.services["model/stt_recognize"]({
+            "partial": True, "deadline_monotonic_s": 0, "encoding": "invalid",
+        }) == {"text": ""}
+    finally:
+        scheduler.close()
+
+
+def test_local_generation_stream_delivers_before_completion_and_cancels():
+    bus = FakeBus()
+    scheduler = ModelInferenceScheduler()
+    manager = ModelManager(vram_safety_margin_mb=0)
+    done = threading.Event()
+
+    class StreamingModel:
+        def generate_stream(self, messages, *, on_text, cancelled, **kwargs):
+            on_text(messages[0]["content"])
+            if cancelled.wait(timeout=2.0):
+                done.set()
+
+    _register(manager, "local_chat", StreamingModel())
+    jobs = register_local_chat_stream_services(bus, manager, scheduler)
+    call = bus.services
+    try:
+        start = call["model/local_generate_start"]({
+            "job_id": "local", "messages": [{"role": "user", "content": "你好。"}],
+        })
+        assert start == {"accepted": True, "job_id": "local"}
+        assert bus.lanes["model/local_generate_next"] == "stream"
+        assert bus.lanes["model/local_generate_cancel"] == "control"
+        payload = {"job_id": "local", "after_seq": 0, "wait_ms": 1000}
+        first = call["model/local_generate_next"](payload)
+        assert first == {"ready": True, "seq": 1, "text": "你好。", "done": False}
+        assert call["model/local_generate_next"](payload) == first
+        assert not done.is_set()
+        call["model/local_generate_cancel"]({"job_id": "local"})
+        assert done.wait(timeout=1.0)
+        with pytest.raises(KeyError, match="local_chat_job_not_found"):
+            call["model/local_generate_next"](payload)
+    finally:
+        jobs.close()
         scheduler.close()
 
 

@@ -7,14 +7,16 @@ import numpy as np
 from PIL import Image
 
 from yuki.cognition.pipeline import DeepRateLimiter, PerceptionPipeline, build_pipeline, scroll_band
+from yuki.cognition.speech_buffer import SpeechBuffer
+from yuki.cognition.vlm import VisualUnderstander
 from yuki.topics import Topics
 
 from tests.fakes import FakeBus
 
 
-def _png_b64() -> str:
+def _png_b64(color: tuple[int, int, int] = (10, 20, 30)) -> str:
     buf = io.BytesIO()
-    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(buf, format="PNG")
+    Image.new("RGB", (4, 4), color=color).save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -332,6 +334,77 @@ def test_pipeline_exposes_authoritative_voice_status_and_cancel():
         pipeline.close()
 
 
+class _PreviewVad:
+    def segments(self, samples):
+        voiced = np.flatnonzero(samples)
+        if not len(voiced):
+            return []
+        return [[0, (int(voiced[-1]) + 1) // 16]]
+
+
+def _feed_voice_frames(pipeline, level, count=5):
+    frame = np.full(320, level, dtype=np.float32)
+    for _ in range(count):
+        pipeline.on_mic(Topics.MIC, {"samples": frame})
+
+
+def test_pipeline_publishes_voice_preview_before_final_utterance():
+    class PreviewSTT(FakeSTT):
+        def recognize_partial(self, samples, sample_rate=16000):
+            return "临时字幕"
+
+    bus = FakeBus()
+    buffer = SpeechBuffer(
+        vad=_PreviewVad(), vad_interval_ms=20, end_silence_ms=100, partial_interval_ms=100,
+    )
+    pipeline = _make_pipeline(bus=bus, stt=PreviewSTT(), speech_buffer=buffer)
+    try:
+        pipeline.on_awake(Topics.AWAKE, {})
+        session_id = pipeline.voice_status()["session_id"]
+        _feed_voice_frames(pipeline, 0.2)
+        preview = _wait_for_topic(bus, Topics.ASR_PARTIAL)
+        assert preview["text"] == "临时字幕"
+        assert preview["session_id"] == session_id
+        assert not any(topic == Topics.USER_UTTERANCE for topic, _ in bus.published)
+
+        _feed_voice_frames(pipeline, 0)
+        assert _wait_for_topic(bus, Topics.USER_UTTERANCE)["text"] == "你好"
+        pipeline.close()
+        assert [event["text"] for topic, event in bus.published if topic == Topics.ASR_PARTIAL] == [
+            "临时字幕", "",
+        ]
+    finally:
+        pipeline.close()
+
+
+def test_cancel_discards_a_partial_result_from_old_voice_session():
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingPreviewSTT(FakeSTT):
+        def recognize_partial(self, samples, sample_rate=16000):
+            started.set()
+            release.wait(timeout=2)
+            return "旧字幕"
+
+    bus = FakeBus()
+    buffer = SpeechBuffer(vad=_PreviewVad(), vad_interval_ms=20, partial_interval_ms=100)
+    pipeline = _make_pipeline(bus=bus, stt=BlockingPreviewSTT(), speech_buffer=buffer)
+    try:
+        pipeline.on_awake(Topics.AWAKE, {})
+        _feed_voice_frames(pipeline, 0.2)
+        assert started.wait(timeout=1)
+        pipeline.cancel_voice()
+        pipeline.on_awake(Topics.AWAKE, {})
+        release.set()
+        pipeline.close()
+        assert not any(topic in {Topics.ASR_PARTIAL, Topics.USER_UTTERANCE}
+                       for topic, _ in bus.published)
+    finally:
+        release.set()
+        pipeline.close()
+
+
 def test_pipeline_tts_events_duck_and_restore_asr():
     sb = FakeSpeechBuffer()
     bus = FakeBus()
@@ -542,7 +615,7 @@ def test_pipeline_focus_passes_decoded_pil_image_to_vlm():
     assert not isinstance(image, str)
 
 
-def test_pipeline_focus_cache_key_uses_source_id_scroll_band():
+def test_pipeline_focus_cache_key_uses_source_id_and_image_fingerprint():
     vlm = FakeVLM()
     pipeline = _make_pipeline(vlm=vlm)
     pipeline.on_focus_changed(
@@ -551,7 +624,7 @@ def test_pipeline_focus_cache_key_uses_source_id_scroll_band():
     deadline = time.monotonic() + 1.0
     while not vlm.understand_calls and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert vlm.understand_calls[0][1] == "https://x.com/a"
+    assert vlm.understand_calls[0][1].startswith("https://x.com/a|image:4x4:")
 
 
 def test_scroll_band_clamps_to_valid_range():
@@ -684,16 +757,168 @@ def test_content_ready_deep_is_rate_limited():
     )
 
 
+def test_deep_cache_only_reuses_unchanged_screen_content(monkeypatch):
+    vlm = VisualUnderstander()
+    inferred = []
+
+    def infer(image):
+        red = image.getpixel((0, 0))[0]
+        inferred.append(red)
+        return {"summary": str(red)}
+
+    monkeypatch.setattr(vlm, "_infer", infer)
+    frame_client = FakeFrameClient()
+    bus = FakeBus()
+    pipeline = _make_pipeline(bus=bus, vlm=vlm, frame_client=frame_client, deep_interval_s=0)
+    try:
+        for frame_id, red in ((1, 10), (2, 200), (3, 200)):
+            frame_client.latest.update(
+                frame_id=frame_id, ts=float(frame_id), png=_png_b64((red, 20, 30)),
+            )
+            bus.published.clear()
+            pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/doc"})
+            result = _wait_for_situation_layer(bus, "deep")
+            assert result["frame_id"] == frame_id
+            assert result["summary"] == str(red)
+    finally:
+        pipeline.close()
+
+    assert inferred == [10, 200]
+
+
+def test_periodic_check_refreshes_new_frames_from_same_source():
+    frame_client = FakeFrameClient()
+    bus = FakeBus()
+    pipeline = _make_pipeline(bus=bus, frame_client=frame_client, deep_interval_s=0)
+    try:
+        pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/doc"})
+        assert _wait_for_situation_layer(bus, "deep")["frame_id"] == 1
+
+        bus.published.clear()
+        frame_client.latest.update(frame_id=2, ts=2.0, png=_png_b64((200, 20, 30)))
+        pipeline.check_deep_due()
+
+        assert _wait_for_situation_layer(bus, "deep")["frame_id"] == 2
+    finally:
+        pipeline.close()
+
+
+def test_deep_result_is_discarded_after_newer_observation(monkeypatch):
+    vlm = FakeVLM()
+    started = threading.Event()
+    release = threading.Event()
+
+    def understand(image, cache_key=None):
+        if image.getpixel((0, 0))[0] == 10:
+            started.set()
+            release.wait(timeout=2)
+        return {"summary": "result"}
+
+    monkeypatch.setattr(vlm, "understand", understand)
+    frame_client = FakeFrameClient()
+    bus = FakeBus()
+    pipeline = _make_pipeline(bus=bus, vlm=vlm, frame_client=frame_client, deep_interval_s=0)
+    try:
+        pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/doc"})
+        assert started.wait(timeout=1)
+
+        frame_client.latest.update(frame_id=2, ts=2.0, png=_png_b64((200, 20, 30)))
+        pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/other"})
+        release.set()
+
+        assert _wait_for_situation_layer(bus, "deep")["frame_id"] == 2
+    finally:
+        release.set()
+        pipeline.close()
+
+
+def test_periodic_check_retries_degraded_result_for_same_frame(monkeypatch):
+    vlm = FakeVLM()
+    attempts = iter((True, False))
+
+    def understand(image, cache_key=None):
+        return {"summary": "result", "degraded": next(attempts)}
+
+    monkeypatch.setattr(vlm, "understand", understand)
+    bus = FakeBus()
+    pipeline = _make_pipeline(bus=bus, vlm=vlm, deep_interval_s=0)
+    try:
+        pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/doc"})
+        assert _wait_for_situation_layer(bus, "deep")["degraded"] is True
+
+        bus.published.clear()
+        pipeline.check_deep_due()
+
+        assert _wait_for_situation_layer(bus, "deep")["degraded"] is False
+    finally:
+        pipeline.close()
+
+
+def test_user_requested_deep_vision_cache_distinguishes_questions(monkeypatch):
+    vlm = VisualUnderstander()
+    inferred = []
+
+    def infer(image, question):
+        inferred.append(question)
+        return {"summary": question, "can_answer": True}
+
+    monkeypatch.setattr(vlm, "_infer_for_question", infer)
+    pipeline = _make_pipeline(vlm=vlm)
+    try:
+        first = pipeline.understand_screen_deep(question="  图表的趋势是什么？  ")
+        second = pipeline.understand_screen_deep(question="图例是什么颜色？")
+        repeated = pipeline.understand_screen_deep(question="图表的趋势是什么？")
+    finally:
+        pipeline.close()
+
+    assert first["summary"] == repeated["summary"] == "图表的趋势是什么？"
+    assert second["summary"] == "图例是什么颜色？"
+    assert first["can_answer"] is True
+    assert inferred == ["图表的趋势是什么？", "图例是什么颜色？"]
+
+
 def test_user_requested_deep_bypasses_rate_limit():
     vlm = FakeVLM()
-    pipeline = _make_pipeline(vlm=vlm)
+    frame_client = FakeFrameClient()
+    pipeline = _make_pipeline(vlm=vlm, frame_client=frame_client)
 
     first = pipeline.understand_screen_deep()
+    # A restarted capture source may reuse a frame ID at a new timestamp.
+    frame_client.latest["ts"] = 2.0
     second = pipeline.understand_screen_deep()
 
     assert first["topic"] == "climate"
+    assert first["frame_id"] == second["frame_id"] == frame_client.latest["frame_id"]
+    assert first["frame_ts"] == 1.0
+    assert second["frame_ts"] == frame_client.latest["ts"]
+    assert first["hwnd"] == frame_client.latest.get("hwnd")
     assert second["topic"] == "climate"
     assert len(vlm.understand_calls) == 2
+    assert vlm.understand_calls[0][1] != vlm.understand_calls[1][1]
+
+
+def test_current_text_distinguishes_unavailable_rpc_from_no_text():
+    text_client = FakeTextClient()
+    pipeline = PerceptionPipeline(
+        vlm=FakeVLM(),
+        stt=FakeSTT(),
+        frame_client=FakeFrameClient(),
+        bus=FakeBus(),
+        text_client=text_client,
+        start_deep_timer=False,
+        start_asr_watchdog=False,
+    )
+    try:
+        result = pipeline.current_text()
+        text_client.evidence = {"text": "", "degraded": True, "reason": "no_text"}
+        absent_text = pipeline.current_text()
+    finally:
+        pipeline.close()
+
+    assert result["text"] == ""
+    assert result["degraded"] is True
+    assert result["reason"] == "text_unavailable"
+    assert absent_text["reason"] == "no_text"
 
 
 def test_user_requested_deep_can_respect_rate_limit_when_disabled():

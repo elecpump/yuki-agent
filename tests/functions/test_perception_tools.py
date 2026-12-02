@@ -6,6 +6,7 @@ from yuki.functions.screen import ScreenQueryPort
 class FakePipeline:
     def __init__(self) -> None:
         self.deep_bypass_values = []
+        self.deep_questions = []
 
     def latest_frame(self) -> dict:
         return {"frame_id": 1, "png": "abc"}
@@ -13,8 +14,9 @@ class FakePipeline:
     def current_text(self) -> dict:
         return {"source": "dom", "text": "hello"}
 
-    def understand_screen_deep(self, *, bypass_rate_limit=None) -> dict:
+    def understand_screen_deep(self, *, bypass_rate_limit=None, question=None) -> dict:
         self.deep_bypass_values.append(bypass_rate_limit)
+        self.deep_questions.append(question)
         return {"topic": "screen"}
 
 
@@ -39,6 +41,25 @@ def test_register_perception_tools_dispatches_to_pipeline_and_probe() -> None:
     assert registry.dispatch({"name": "text.extract"})["result"]["text"] == "hello"
     assert registry.dispatch({"name": "vision.understand"})["result"]["topic"] == "screen"
     assert pipeline.deep_bypass_values == [True]
+    assert pipeline.deep_questions == [None]
+
+
+def test_vision_understand_accepts_an_optional_question() -> None:
+    registry = FunctionRegistry()
+    pipeline = FakePipeline()
+    register_perception_tools(registry, pipeline, foreground_probe=FakeProbe())
+
+    result = registry.dispatch({
+        "name": "vision.understand",
+        "arguments": {"question": "  Which series rises in the chart?  "},
+    })
+
+    assert result["ok"] is True
+    assert pipeline.deep_bypass_values == [True]
+    assert pipeline.deep_questions == ["Which series rises in the chart?"]
+    parameters = registry.get_tool_schema("vision.understand")["function"]["parameters"]
+    assert "question" in parameters["properties"]
+    assert "question" not in parameters.get("required", [])
 
 
 def test_screen_query_port_protocol_exists():

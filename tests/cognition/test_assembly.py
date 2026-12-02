@@ -1,3 +1,5 @@
+import json
+
 from yuki.cognition.assembly import (
     COGNITION_HISTORY_TURNS_SERVICE,
     COGNITION_VOICE_CANCEL_SERVICE,
@@ -210,6 +212,61 @@ def test_cloud_missing_api_key_skips_cloud_components(tmp_path, monkeypatch):
     finally:
         runtime.context.close()
         runtime.memory.close()
+
+
+def test_episode_cloud_request_filters_related_memories_from_topic_lookup(tmp_path, monkeypatch):
+    database = tmp_path / "memory.db"
+    memory = MemoryManager(MemoryStore(database))
+    contents = ["tea public probe", "tea private probe", "tea restricted probe"]
+    memory_ids = [
+        memory.write("preference", content, sensitivity=sensitivity, metadata={"probe": "internal"})
+        for sensitivity, content in enumerate(contents)
+    ]
+    thread = ThreadTurnStore(database, episode_idle_s=10)
+    try:
+        thread.add_user("tea", at=100.0)
+        assert thread.close_idle_episode(at=120.0) is not None
+    finally:
+        thread.close()
+
+    requests = []
+
+    def capture_request(_url, _headers, payload, _timeout):
+        requests.append(json.loads(payload["messages"][-1]["content"].splitlines()[1]))
+        return {"choices": [{"message": {"content": '{"candidates": []}'}}]}
+
+    monkeypatch.setenv("YUKI_CLOUD_API_KEY", "test-key")
+    monkeypatch.setattr("yuki.cognition.l2.client._default_post", capture_request)
+    runtime = CognitionAssembler(
+        Config(
+            cloud={"enabled": True},
+            persona={"snapshots_path": str(tmp_path / "persona.json"), "enable_llm_refine": False},
+            soul={
+                "path": str(tmp_path / "soul.json"),
+                "cooldown_state_path": str(tmp_path / "cooldown.json"),
+                "snapshots_dir": str(tmp_path / "snapshots"),
+            },
+        ),
+        FakeBus(),
+        pipeline=FakePipeline(),
+        memory=memory,
+    ).assemble()
+
+    scheduler = runtime.thread_maintenance_scheduler
+    try:
+        assert scheduler.tick() is True
+        assert requests[0]["related_active_memories"] == [
+            {
+                "id": memory_ids[0],
+                "memory_type": "preference",
+                "content": contents[0],
+                "revision": 1,
+            }
+        ]
+    finally:
+        scheduler.close()
+        runtime.context.close()
+        memory.close()
 
 
 def test_cognition_assembler_uses_persistent_thread_store(tmp_path):

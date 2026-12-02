@@ -1,6 +1,8 @@
+from typing import Literal
+
 from yuki.cognition.context.snapshot import ContextSnapshot
 from yuki.cognition.l2.client import CloudClient, CloudError
-from yuki.cognition.l2.loop import AgentLoop, make_summarize
+from yuki.cognition.l2.loop import DEFAULT_MAX_DURATION_S, AgentLoop, make_summarize
 from yuki.cognition.l2.view import CloudViewBuilder
 from yuki.functions.registry import FunctionRegistry
 from yuki.memory.manager import MemoryManager
@@ -19,6 +21,10 @@ DEFAULT_PERSONA_PROMPT = (
 )
 
 
+class DesktopAnalysisUnavailable(CloudError):
+    """The desktop workflow is unavailable in the current installation."""
+
+
 class CloudBridge:
     """L2 云桥：请求构建 + 工具调用多轮 + 失败抛 CloudError。"""
 
@@ -31,26 +37,46 @@ class CloudBridge:
         persona_name: str = "yuki",
         view_builder: CloudViewBuilder | None = None,
         loop_kw: dict | None = None,
+        *,
+        text_backend: Literal["native", "langgraph"] = "native",
+        desktop_checkpoint_path: str | None = None,
     ) -> None:
         self._client = client
         self._registry = registry
         self._max_turns = max_turns
         self._system = system_prompt or DEFAULT_PERSONA_PROMPT.format(persona=persona_name)
-        summarize = make_summarize(client)
         self._view_builder = view_builder or CloudViewBuilder()
-        self.loop = AgentLoop(
-            client,
-            registry,
-            system_prompt=self._system,
-            view_builder=self._view_builder,
-            summarize=summarize,
-            max_steps=max_turns,
+        loop_options = {
             **(loop_kw or {}),
-        )
+            "system_prompt": self._system,
+            "view_builder": self._view_builder,
+            "summarize": make_summarize(client),
+            "max_steps": max_turns,
+        }
+        self.loop = AgentLoop(client, registry, **loop_options)
+        self._desktop_timeout_s = loop_options.get("max_duration_s", DEFAULT_MAX_DURATION_S)
+        self._desktop_checkpoint_path = desktop_checkpoint_path
+        self._text_loop: AgentLoop | None = None
+        if text_backend == "langgraph":
+            try:
+                from yuki.cognition.l2.langgraph_loop import LangGraphAgentLoop
+            except ModuleNotFoundError as exc:
+                if exc.name != "langgraph":
+                    raise
+                raise RuntimeError(
+                    "agent_loop.text_backend=langgraph requires pip install -e '.[langgraph]'"
+                ) from exc
+            self._text_loop = LangGraphAgentLoop(client, registry, **loop_options)
+
+    @property
+    def text_loop(self) -> AgentLoop:
+        return self._text_loop if self._text_loop is not None else self.loop
 
     def set_system_prompt(self, text: str) -> None:
         self._system = text
         self.loop.set_system_prompt(text)
+        if self._text_loop is not None:
+            self._text_loop.set_system_prompt(text)
 
     def refine_persona(self, text: str) -> str:
         messages = [
@@ -60,6 +86,28 @@ class CloudBridge:
         response = self._client.chat(messages, timeout_s=5.0)
         return (response["choices"][0]["message"].get("content") or "").strip()
 
+    def analyze_desktop(self, utterance: str, *, task_id: str | None = None) -> str:
+        if self._registry is None:
+            raise DesktopAnalysisUnavailable("桌面分析所需的屏幕和记忆工具不可用。")
+        if task_id is not None and self._desktop_checkpoint_path is None:
+            raise DesktopAnalysisUnavailable("桌面分析的恢复存储不可用。")
+        try:
+            from yuki.cognition.l2.desktop_workflow import run_desktop_workflow
+            return run_desktop_workflow(
+                utterance,
+                client=self._client,
+                registry=self._registry,
+                timeout_s=self._desktop_timeout_s,
+                thread_id=task_id,
+                checkpoint_path=self._desktop_checkpoint_path if task_id is not None else None,
+            )
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"langgraph", "langgraph.checkpoint.sqlite"}:
+                raise
+            raise DesktopAnalysisUnavailable(
+                "桌面分析需要安装 LangGraph 可选依赖（pip install -e '.[langgraph]'）。"
+            ) from exc
+
     def generate(
         self,
         utterance: str,
@@ -67,7 +115,7 @@ class CloudBridge:
         memory: MemoryManager | None = None,
     ) -> str:
         try:
-            result = self.loop.run(utterance, context or ContextSnapshot(), memory)
+            result = self.text_loop.run(utterance, context or ContextSnapshot(), memory)
             text = (result.get("text") or "").strip()
             if result.get("failed"):
                 raise CloudError(f"tool loop exceeded max_turns={self._max_turns}")

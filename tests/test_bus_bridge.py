@@ -63,6 +63,8 @@ def test_bridge_proxies_services_and_mirrors_events():
     bridge.start()
     try:
         assert remote.services["echo"]({"value": 3}) == {"value": 3}
+        local.publish(Topics.CHAT_DELTA, {"request_id": "test", "text": "provisional"})
+        local.publish(Topics.ASR_PARTIAL, {"session_id": 1, "text": "unconfirmed"})
         local.publish("event/test", {"ok": True})
         deadline = time.monotonic() + 1.0
         while not remote.events and time.monotonic() < deadline:

@@ -57,6 +57,7 @@ pip install -e ".[ml]"            # 追加 VLM/STT 模型推理依赖
 pip install -e ".[asr]"           # 追加唤醒词检测（openWakeWord）
 pip install -e ".[tts]"           # 追加语音合成（IndexTTS-2.5）
 pip install -e ".[desktop]"       # 追加 HTTP/WS Gateway（FastAPI/uvicorn）
+pip install -e ".[langgraph]"     # 追加云端文本对话的 LangGraph 试点后端
 ```
 
 桌面前端还需要 Node.js 20+；构建 Tauri 安装包需要 Rust stable 和 Windows WebView2
@@ -125,6 +126,29 @@ Windows 自有后端退出会先尝试向 supervisor 进程组投递 `CTRL_BREAK
 `memory`、`vlm`、`cloud`、`wake_word`、`gateway`、`persona` 等。密钥走环境变量，
 如 `YUKI_CLOUD_API_KEY`；不要提交本地 `data/`、`logs/`。
 
+安装 LangGraph extra 并配置云端模型后，把 `config.yaml` 中 `agent_loop` 下的
+`text_backend` 设为 `langgraph`，即可为经现有路由进入云端的文本对话启用试点。
+也可把环境变量 `YUKI_AGENT_LOOP_TEXT_BACKEND` 设为 `langgraph`。
+将后端设为 `native` 可切回默认实现。
+
+桌面端的普通文字对话会逐步显示回复。直接使用 `/ws/chat` 时可发送 `{"text": "你好", "stream": true}`，
+累积 `done: false` 的 `assistant_chunk`，遇到 `reset: true` 清空草稿，并用 `done: true` 的消息作为终稿。
+语音监听期间显示临时转写，Thread 中只保存最终转写。`stt.partial_interval_ms` 控制字幕更新频率，设为 `0` 可关闭字幕。
+
+桌面聊天里的「桌面分析」作用于下一条消息。切到要分析的应用窗口后回到 Yuki，
+选择「桌面分析」并提问。它并行提取窗口文字并检索可发往云端的公开记忆，文字证据不足时补做视觉分析。
+该模式需要启用云端模型和安装 `.[langgraph]`，可与 `text_backend: native` 一同使用。
+
+可恢复的桌面任务将任务状态和有限长度的文字证据保存在 `agent_loop.desktop_checkpoint_path`
+指定的 SQLite 文件中，默认位置为 `data/desktop_workflows.db`。任务中断后，桌面聊天会显示
+「继续分析」。恢复会复用已完成的图步骤，并沿用原任务的对话轮次。
+
+- `POST /api/chat/desktop-tasks` 提交 `{"text": "分析这个页面"}`，返回 `202` 和任务 ID。
+- `GET /api/chat/desktop-tasks/{task_id}` 查询任务状态和结果。
+- `POST /api/chat/desktop-tasks/{task_id}/resume` 继续已中断或失败的任务。
+
+已有的同步入口 `POST /api/chat` 和 `/ws/chat` 也接受 `"mode": "desktop_analysis"`。
+
 ### Soul 手动恢复
 
 恢复前先停止 `yuki`/supervisor，避免运行进程与 CLI 同时写 `soul.json`。建议先备份
@@ -169,6 +193,19 @@ npm run typecheck
 npm run lint
 npm run build                 # 纯 Web 生产构建
 ```
+
+### 上下文预算基线
+
+运行 `python scripts/benchmark_context_budget.py --runs 100`。脚本使用固定的合成输入和本地模拟模型，统计完整请求的提示词估算、输出预留和近期记录保留情况。
+
+| 合成场景 | 改动前提示词估算 | 改动后提示词估算 | 行为检查 |
+| --- | ---: | ---: | --- |
+| 长文本路由 | 1,882 | 1,140 | 裁剪后的路由 JSON 可解析 |
+| 本地长历史 | 5,739 | 5,734 | 最新四条记录从 0 条提升到 4 条 |
+| 云端长历史 | 5,498 | 2,792 | 保留当前问题和最新四条记录 |
+| 云端多轮工具压缩峰值 | 6,964 | 4,296 | 保留当前问题，工具结果 JSON 可解析 |
+
+表里的估算包含消息和工具定义，输出预留单独记录。这些数字用于回归比较，实际 token 和延迟取决于模型与运行环境。
 
 ## 文档
 

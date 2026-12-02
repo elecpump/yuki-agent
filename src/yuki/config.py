@@ -189,6 +189,7 @@ class SttConfig(BaseModel):
     language: str = "auto"
     use_itn: bool = True
     warmup: bool = True
+    partial_interval_ms: int = Field(1000, ge=0)
     retry_window_s: float = Field(60.0, ge=0.0)
     vad: SttVadConfig = Field(default_factory=SttVadConfig)
 
@@ -219,6 +220,8 @@ class CloudConfig(BaseModel):
 
 
 class AgentLoopConfig(BaseModel):
+    text_backend: Literal["native", "langgraph"] = "native"
+    desktop_checkpoint_path: str = Field("data/desktop_workflows.db", min_length=1)
     max_steps: int | None = Field(None, ge=1)
     max_duration_s: float = Field(15.0, ge=1.0)
     transition_enabled: bool = True

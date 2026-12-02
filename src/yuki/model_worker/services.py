@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import numpy as np
 from PIL import Image
@@ -14,7 +16,7 @@ from PIL import Image
 from yuki.model_worker.controller import ModelUnavailableError
 from yuki.model_worker.manager import InsufficientVramError, ModelManager
 from yuki.model_worker.operations import ModelOperationFailure, ModelOperationStore
-from yuki.model_worker.scheduler import ModelInferenceScheduler
+from yuki.model_worker.scheduler import InferenceDeadlineExceededError, ModelInferenceScheduler
 from yuki.runtime_bus import RuntimeBusProtocol
 
 
@@ -179,22 +181,31 @@ def register_management_services(
     )
 
 
+_Chunk = TypeVar("_Chunk", bytes, str)
+
+
 @dataclass
-class _TtsJob:
+class _StreamingJob(Generic[_Chunk]):
     job_id: str
     condition: threading.Condition = field(
         default_factory=lambda: threading.Condition(threading.RLock())
     )
-    chunks: dict[int, bytes] = field(default_factory=dict)
+    chunks: dict[int, _Chunk] = field(default_factory=dict)
     next_seq: int = 1
-    acknowledged_seq: int = 0
+    delivered: bool = False
     done: bool = False
     error: str | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
+    future: Future | None = None
     last_access: float = field(default_factory=time.monotonic)
 
 
-class TtsJobStore:
+class _StreamingJobStore(Generic[_Chunk]):
+    _model_name: str
+    _priority: int
+    _error_code: str
+    _chunk_key: str
+
     def __init__(
         self,
         manager: ModelManager,
@@ -209,7 +220,7 @@ class TtsJobStore:
         self._max_chunks = max(1, max_chunks)
         self._ttl_s = ttl_s
         self._oom_retry = max(0, oom_retry)
-        self._jobs: dict[str, _TtsJob] = {}
+        self._jobs: dict[str, _StreamingJob[_Chunk]] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         cleanup_interval_s = min(1.0, max(0.01, self._ttl_s / 2.0))
@@ -217,7 +228,7 @@ class TtsJobStore:
             target=self._cleanup_loop,
             args=(cleanup_interval_s,),
             daemon=True,
-            name="yuki-tts-job-cleanup",
+            name=f"yuki-{self._model_name}-job-cleanup",
         )
         self._cleanup_thread.start()
 
@@ -228,10 +239,10 @@ class TtsJobStore:
         self._cleanup()
         with self._lock:
             if self._stop.is_set():
-                raise RuntimeError("tts_job_store_stopped")
+                raise RuntimeError(f"{self._model_name}_job_store_stopped")
             if job_id in self._jobs:
                 raise ValueError("job_id_exists")
-            job = _TtsJob(job_id)
+            job = _StreamingJob[_Chunk](job_id)
             self._jobs[job_id] = job
 
         def produce() -> None:
@@ -239,55 +250,65 @@ class TtsJobStore:
                 return
             invocation = 0
 
-            def synthesize(model: Any) -> None:
+            def emit(chunk: _Chunk) -> None:
+                with job.condition:
+                    if job.cancelled.is_set():
+                        return
+                    if len(job.chunks) >= self._max_chunks:
+                        job.error = "client_slow"
+                        job.cancelled.set()
+                        return
+                    job.chunks[job.next_seq] = chunk
+                    job.next_seq += 1
+                    job.condition.notify_all()
+
+            def generate(model: Any) -> None:
                 nonlocal invocation
                 if job.cancelled.is_set():
                     return
                 invocation += 1
                 if invocation > 1:
                     with job.condition:
-                        if job.acknowledged_seq:
-                            raise RuntimeError("tts_retry_after_delivery")
+                        if job.delivered:
+                            raise RuntimeError(f"{self._model_name}_retry_after_delivery")
                         job.chunks.clear()
                         job.next_seq = 1
-                chunks = model.synthesize_stream(
-                    str(payload.get("text") or ""),
-                    emotion_vector=payload.get("emotion_vector"),
-                    ref_audio=payload.get("ref_audio"),
-                    lang=payload.get("lang"),
-                )
-                for chunk in chunks:
-                    if job.cancelled.is_set():
-                        break
-                    with job.condition:
-                        if len(job.chunks) >= self._max_chunks:
-                            job.error = "client_slow"
-                            break
-                        job.chunks[job.next_seq] = bytes(chunk)
-                        job.next_seq += 1
-                        job.condition.notify_all()
+                self._stream(model, payload, job.cancelled, emit)
 
             try:
                 self._manager.run_inference(
-                    "tts",
-                    synthesize,
+                    self._model_name,
+                    generate,
                     oom_retry=self._oom_retry,
                 )
             except Exception:
                 with job.condition:
-                    job.error = "synthesis_failed"
+                    if not job.cancelled.is_set():
+                        job.error = self._error_code
             finally:
                 with job.condition:
                     job.done = True
                     job.condition.notify_all()
 
         try:
-            self._scheduler.submit(produce, lane="interactive", priority=80)
+            future = self._scheduler.submit(produce, lane="interactive", priority=self._priority)
         except Exception:
             with self._lock:
                 self._jobs.pop(job_id, None)
             raise
+        with job.condition:
+            job.future = future
+            if job.cancelled.is_set():
+                future.cancel()
         return {"job_id": job_id, "accepted": True}
+
+    def _stream(
+        self, model: Any, payload: dict, cancelled: threading.Event, emit: Callable[[_Chunk], None]
+    ) -> None:
+        raise NotImplementedError
+
+    def _serialize_chunk(self, chunk: _Chunk) -> str:
+        raise NotImplementedError
 
     def next(self, payload: dict) -> dict:
         job = self._job(str(payload.get("job_id") or ""))
@@ -295,17 +316,17 @@ class TtsJobStore:
         wait_s = min(max(float(payload.get("wait_ms") or 0) / 1000.0, 0.0), 5.0)
         deadline = time.monotonic() + wait_s
         with job.condition:
-            job.acknowledged_seq = max(job.acknowledged_seq, after_seq)
             for sequence in [seq for seq in job.chunks if seq <= after_seq]:
                 job.chunks.pop(sequence, None)
             while True:
                 available = [seq for seq in job.chunks if seq > after_seq]
                 if available:
                     sequence = min(available)
+                    job.delivered = True
                     return {
                         "ready": True,
                         "seq": sequence,
-                        "pcm_b64": base64.b64encode(job.chunks[sequence]).decode("ascii"),
+                        self._chunk_key: self._serialize_chunk(job.chunks[sequence]),
                         "done": False,
                     }
                 if job.done:
@@ -321,11 +342,17 @@ class TtsJobStore:
 
     def cancel(self, payload: dict) -> dict:
         job = self._job(str(payload.get("job_id") or ""))
-        job.cancelled.set()
+        self._stop_job(job)
+        return {}
+
+    @staticmethod
+    def _stop_job(job: _StreamingJob) -> None:
         with job.condition:
+            job.cancelled.set()
+            if job.future is not None:
+                job.future.cancel()
             job.done = True
             job.condition.notify_all()
-        return {}
 
     def close(self) -> None:
         if self._stop.is_set():
@@ -335,20 +362,17 @@ class TtsJobStore:
             jobs = list(self._jobs.values())
             self._jobs.clear()
         for job in jobs:
-            job.cancelled.set()
-            with job.condition:
-                job.done = True
-                job.condition.notify_all()
+            self._stop_job(job)
         self._cleanup_thread.join(timeout=2.0)
 
-    def _job(self, job_id: str) -> _TtsJob:
+    def _job(self, job_id: str) -> _StreamingJob[_Chunk]:
         self._cleanup()
         with self._lock:
             job = self._jobs.get(job_id)
             if job is not None:
                 job.last_access = time.monotonic()
         if job is None:
-            raise KeyError("tts_job_not_found")
+            raise KeyError(f"{self._model_name}_job_not_found")
         return job
 
     def _cleanup(self) -> None:
@@ -362,14 +386,77 @@ class TtsJobStore:
             for job in expired:
                 self._jobs.pop(job.job_id, None)
         for job in expired:
-            job.cancelled.set()
-            with job.condition:
-                job.done = True
-                job.condition.notify_all()
+            self._stop_job(job)
 
     def _cleanup_loop(self, interval_s: float) -> None:
         while not self._stop.wait(interval_s):
             self._cleanup()
+
+
+class TtsJobStore(_StreamingJobStore[bytes]):
+    _model_name = "tts"
+    _priority = 80
+    _error_code = "synthesis_failed"
+    _chunk_key = "pcm_b64"
+
+    def _stream(
+        self, model: Any, payload: dict, cancelled: threading.Event, emit: Callable[[bytes], None]
+    ) -> None:
+        chunks = model.synthesize_stream(
+            str(payload.get("text") or ""),
+            emotion_vector=payload.get("emotion_vector"),
+            ref_audio=payload.get("ref_audio"),
+            lang=payload.get("lang"),
+        )
+        for chunk in chunks:
+            emit(bytes(chunk))
+            if cancelled.is_set():
+                break
+
+    def _serialize_chunk(self, chunk: bytes) -> str:
+        return base64.b64encode(chunk).decode("ascii")
+
+
+class LocalChatJobStore(_StreamingJobStore[str]):
+    _model_name = "local_chat"
+    _priority = 100
+    _error_code = "local_generation_failed"
+    _chunk_key = "text"
+
+    def _stream(
+        self, model: Any, payload: dict, cancelled: threading.Event, emit: Callable[[str], None]
+    ) -> None:
+        model.generate_stream(
+            list(payload.get("messages") or []),
+            on_text=emit,
+            cancelled=cancelled,
+            max_new_tokens=int(payload.get("max_new_tokens") or 256),
+            timeout_ms=payload.get("timeout_ms"),
+        )
+
+    def _serialize_chunk(self, chunk: str) -> str:
+        return chunk
+
+    def cancel(self, payload: dict) -> dict:
+        with self._lock:
+            job = self._jobs.pop(str(payload.get("job_id") or ""), None)
+        if job is not None:
+            self._stop_job(job)
+        return {}
+
+
+def register_local_chat_stream_services(
+    bus: RuntimeBusProtocol,
+    manager: ModelManager,
+    scheduler: ModelInferenceScheduler,
+    *,
+    oom_retry: int = 0,
+) -> LocalChatJobStore:
+    jobs = LocalChatJobStore(manager, scheduler, oom_retry=oom_retry)
+    bus.respond("model/local_generate_start", jobs.start)
+    bus.respond("model/local_generate_next", jobs.next, lane="stream")
+    bus.respond("model/local_generate_cancel", jobs.cancel, lane="control")
+    return jobs
 
 
 def register_inference_services(
@@ -385,6 +472,7 @@ def register_inference_services(
         *,
         lane: str,
         priority: int,
+        deadline: float | None = None,
     ) -> Any:
         def execute() -> Any:
             return manager.run_inference(
@@ -393,24 +481,56 @@ def register_inference_services(
                 oom_retry=oom_retry,
             )
 
-        return scheduler.submit(execute, lane=lane, priority=priority).result()
+        future = scheduler.submit(execute, lane=lane, priority=priority, deadline=deadline)
+        if deadline is None:
+            return future.result()
+        try:
+            return future.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            if future.done():
+                return future.result()
+            future.cancel()
+            raise InferenceDeadlineExceededError() from None
 
     def vlm(payload: dict, *, question: bool = False) -> dict:
-        raw = base64.b64decode(str(payload.get("image_png_b64") or ""))
-        image = Image.open(io.BytesIO(raw)).convert("RGB")
+        raw_deadline = payload.get("deadline_monotonic_s")
+        deadline = float(raw_deadline) if raw_deadline is not None else None
+        if deadline is not None and not math.isfinite(deadline):
+            raise ValueError("invalid_inference_deadline")
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise InferenceDeadlineExceededError()
+            raw = base64.b64decode(str(payload.get("image_png_b64") or ""))
+            image = Image.open(io.BytesIO(raw)).convert("RGB")
 
-        def infer(model: Any) -> dict:
+            def infer(model: Any) -> dict:
+                if question:
+                    return model.understand_for_question(
+                        image,
+                        str(payload.get("question") or ""),
+                        cache_key=payload.get("cache_key"),
+                    )
+                return model.understand(image, cache_key=payload.get("cache_key"))
+
+            context = run("vlm", infer, lane="background", priority=30, deadline=deadline)
+        except InferenceDeadlineExceededError as exc:
+            context = {
+                "topic": "", "summary": "", "content_type": "unknown", "key_points": [],
+                "degraded": True, "reason": str(exc),
+            }
             if question:
-                return model.understand_for_question(
-                    image,
-                    str(payload.get("question") or ""),
-                    cache_key=payload.get("cache_key"),
-                )
-            return model.understand(image, cache_key=payload.get("cache_key"))
-
-        return {"context": run("vlm", infer, lane="background", priority=30)}
+                context["can_answer"] = False
+        return {"context": context}
 
     def stt(payload: dict) -> dict:
+        partial = payload.get("partial") is True
+        deadline = None
+        if partial:
+            now = time.monotonic()
+            raw_deadline = payload.get("deadline_monotonic_s")
+            deadline = float(raw_deadline) if raw_deadline is not None else now + 1.5
+            if not math.isfinite(deadline) or deadline <= now:
+                return {"text": ""}
         if payload.get("encoding") != "pcm_s16le":
             raise ValueError("unsupported_audio_encoding")
         pcm = np.frombuffer(
@@ -418,12 +538,16 @@ def register_inference_services(
             dtype="<i2",
         )
         samples = pcm.astype(np.float32) / 32767.0
-        text = run(
-            "stt",
-            lambda model: model.recognize(samples, int(payload.get("sample_rate") or 16000)),
-            lane="interactive",
-            priority=90,
-        )
+        try:
+            text = run(
+                "stt",
+                lambda model: model.recognize(samples, int(payload.get("sample_rate") or 16000)),
+                lane="background" if partial else "interactive",
+                priority=40 if partial else 90,
+                deadline=deadline,
+            )
+        except InferenceDeadlineExceededError:
+            return {"text": ""}
         return {"text": text}
 
     def local_generate(payload: dict) -> dict:

@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import numpy as np
 
 from yuki.cognition.vad import FsmnVadBackend
@@ -19,6 +21,7 @@ class SpeechBuffer:
         end_silence_ms: int | None = None,
         max_utterance_s: float = 10.0,
         silent_frames: int | None = None,
+        partial_interval_ms: int = 1000,
     ) -> None:
         self._sample_rate = int(sample_rate)
         self._frame_ms = int(frame_ms)
@@ -31,12 +34,15 @@ class SpeechBuffer:
             end_silence_ms = int(silent_frames * self._frame_ms) if silent_frames else 800
         self._end_silence_ms = max(0, int(end_silence_ms))
         self._max_samples = max(1, int(float(max_utterance_s) * self._sample_rate))
+        self._partial_samples = self._sample_rate * max(0, partial_interval_ms) // 1000
         self.on_utterance = on_utterance
+        self.on_partial: Callable[[np.ndarray], None] | None = None
         self._audio: list[np.ndarray] = []
         self._speech: list[np.ndarray] = []
         self._segments: list[list[int]] = []
         self._audio_samples = 0
         self._last_vad_samples = 0
+        self._last_partial_samples = 0
 
     def _get_vad(self):
         if self._vad is None:
@@ -77,6 +83,11 @@ class SpeechBuffer:
         last_end_ms = self._segments[-1][1] if self._segments else 0
         if total_ms - last_end_ms >= self._end_silence_ms:
             self._flush()
+        elif self._audio_samples < self._max_samples and self.on_partial and self._partial_samples:
+            voiced_samples = sum(len(segment) for segment in self._speech)
+            if voiced_samples - self._last_partial_samples >= self._partial_samples:
+                self._last_partial_samples = voiced_samples
+                self.on_partial(self._voiced_audio())
 
     def _normalize_segments(self, segments, sample_count: int) -> list[list[int]]:
         duration_ms = int(round(sample_count / max(1, self._sample_rate) * 1000))
@@ -115,11 +126,13 @@ class SpeechBuffer:
     def has_speech(self) -> bool:
         return bool(self._speech)
 
+    def _voiced_audio(self) -> np.ndarray:
+        return np.concatenate(self._speech) if len(self._speech) > 1 else self._speech[0]
+
     def _flush(self) -> None:
         if self._speech and self.on_utterance is not None:
-            utterance = np.concatenate(self._speech) if len(self._speech) > 1 else self._speech[0]
             try:
-                self.on_utterance(utterance)
+                self.on_utterance(self._voiced_audio())
             except Exception:
                 logger.exception("utterance callback failed")
         self.reset()
@@ -130,3 +143,4 @@ class SpeechBuffer:
         self._segments = []
         self._audio_samples = 0
         self._last_vad_samples = 0
+        self._last_partial_samples = 0

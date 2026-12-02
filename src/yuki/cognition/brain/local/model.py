@@ -120,13 +120,9 @@ class LocalChatModel:
     ) -> str:
         self._load()
         with self._infer_lock:
-            prompt = self._format_messages(messages)
-            inputs = self._tokenizer(prompt, return_tensors="pt")
-            device = getattr(self._model, "device", None)
-            if device is not None and hasattr(inputs, "to"):
-                inputs = inputs.to(device)
             import torch
 
+            inputs = self._encode_messages(messages)
             generate_kwargs = {"max_new_tokens": max_new_tokens}
             if timeout_ms is not None:
                 generate_kwargs["max_time"] = max(0.001, timeout_ms / 1000.0)
@@ -135,6 +131,50 @@ class LocalChatModel:
             input_len = inputs["input_ids"].shape[-1]
             generated = outputs[0][input_len:]
             return self._tokenizer.decode(generated, skip_special_tokens=True).strip()
+
+    def generate_stream(
+        self,
+        messages: Sequence[dict],
+        *,
+        on_text: Callable[[str], None],
+        cancelled: threading.Event,
+        max_new_tokens: int = 256,
+        timeout_ms: int | None = None,
+    ) -> None:
+        import torch
+        from transformers import StoppingCriteria, StoppingCriteriaList, TextStreamer
+
+        class CallbackStreamer(TextStreamer):
+            def on_finalized_text(self, text: str, stream_end: bool = False) -> None:
+                if text and not cancelled.is_set():
+                    on_text(text)
+
+        class StopWhenCancelled(StoppingCriteria):
+            def __call__(self, input_ids, scores, **kwargs) -> bool:
+                return cancelled.is_set()
+
+        self._load()
+        with self._infer_lock:
+            if cancelled.is_set():
+                return
+            inputs = self._encode_messages(messages)
+            generate_kwargs = {"max_new_tokens": max_new_tokens}
+            if timeout_ms is not None:
+                generate_kwargs["max_time"] = max(0.001, timeout_ms / 1000.0)
+            with torch.no_grad():
+                self._model.generate(
+                    **inputs,
+                    **generate_kwargs,
+                    streamer=CallbackStreamer(
+                        self._tokenizer, skip_prompt=True, skip_special_tokens=True
+                    ),
+                    stopping_criteria=StoppingCriteriaList([StopWhenCancelled()]),
+                )
+
+    def _encode_messages(self, messages: Sequence[dict]):
+        inputs = self._tokenizer(self._format_messages(messages), return_tensors="pt")
+        device = getattr(self._model, "device", None)
+        return inputs.to(device) if device is not None and hasattr(inputs, "to") else inputs
 
     def _format_messages(self, messages: Sequence[dict]) -> str:
         if hasattr(self._tokenizer, "apply_chat_template"):

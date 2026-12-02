@@ -2,6 +2,7 @@ import type { HealthSnapshot } from "../../types/api";
 
 export type ChannelName = "status" | "chat";
 export type ChannelState = "idle" | "connecting" | "open" | "reconnecting" | "closed";
+export type ChatMode = "chat" | "desktop_analysis";
 
 export interface HealthMessage {
   type: "health";
@@ -14,7 +15,7 @@ export interface PingMessage {
   ts: number;
 }
 
-export interface AssistantChunkMessage {
+export interface AssistantFinalMessage {
   type: "assistant_chunk";
   task_id: string;
   text: string;
@@ -27,6 +28,21 @@ export interface AssistantChunkMessage {
   done: true;
   status: "completed" | "failed" | "cancel_requested" | string;
   error?: string;
+}
+
+export interface AssistantDeltaMessage {
+  type: "assistant_chunk";
+  task_id: string;
+  text: string;
+  done: false;
+  reset?: boolean;
+}
+
+export type AssistantChunkMessage = AssistantFinalMessage | AssistantDeltaMessage;
+
+export interface AsrPartialMessage {
+  type: "asr_partial";
+  data: { text: string; session_id: number | null; ts: number };
 }
 
 export interface InterruptAckMessage {
@@ -48,6 +64,7 @@ export interface VoiceTurnMessage {
 export type StatusServerMessage = HealthMessage | PingMessage;
 export type ChatServerMessage =
   | AssistantChunkMessage
+  | AsrPartialMessage
   | VoiceTurnMessage
   | PingMessage
   | InterruptAckMessage;

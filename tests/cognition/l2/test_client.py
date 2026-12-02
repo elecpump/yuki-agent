@@ -1,3 +1,4 @@
+import io
 import json
 import urllib.error
 
@@ -123,3 +124,36 @@ def test_chat_accepts_per_call_timeout():
     assert captured["timeout"] == 2.0
     client.chat([{"role": "user", "content": "x"}])
     assert captured["timeout"] == 10.0
+
+
+def test_chat_stream_posts_sse_request_and_reads_each_event(monkeypatch):
+    first = {"choices": [{"index": 0, "delta": {"content": "你好"}}]}
+    last = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    body = io.BytesIO(
+        b": heartbeat\r\n\r\n"
+        + b"data: {\n"
+        + f"data: {json.dumps(first, ensure_ascii=False)[1:]}\r\n\r\n".encode()
+        + f"data: {json.dumps(last)}\n\ndata: [DONE]\n\n".encode()
+    )
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured.update(
+            headers=dict(request.header_items()),
+            payload=json.loads(request.data),
+            timeout=timeout,
+        )
+        return body
+
+    monkeypatch.setattr("yuki.cognition.l2.client.urllib.request.urlopen", fake_urlopen)
+    client = CloudClient("https://api.example.com/v1", "m1", api_key="k")
+    stream = client.chat_stream([], timeout_s=2, max_tokens=32)
+
+    assert next(stream) == first
+    assert not body.closed
+    assert list(stream) == [last]
+    assert body.closed
+    assert captured["headers"]["Accept"] == "text/event-stream"
+    assert captured["headers"]["Authorization"] == "Bearer k"
+    assert captured["payload"] == {"model": "m1", "messages": [], "stream": True, "max_tokens": 32}
+    assert captured["timeout"] == 2

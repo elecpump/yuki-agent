@@ -1,4 +1,5 @@
 import type {
+  DesktopAnalysisTask,
   HealthSnapshot,
   HistoryTurn,
   LocalModelAcceptedOperation,
@@ -55,4 +56,28 @@ export function getHistoryTurns(
   signal?: AbortSignal,
 ): Promise<{ turns: HistoryTurn[] }> {
   return requestJson<{ turns: HistoryTurn[] }>(`/api/history/turns?limit=${limit}`, { signal });
+}
+
+const desktopTasksPath = "/api/chat/desktop-tasks";
+
+export function startDesktopAnalysis(
+  text: string,
+  signal?: AbortSignal,
+): Promise<DesktopAnalysisTask> {
+  return requestJson<DesktopAnalysisTask>(desktopTasksPath, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+    signal,
+  });
+}
+
+export function getDesktopAnalysis(taskId: string, signal?: AbortSignal): Promise<DesktopAnalysisTask> {
+  return requestJson<DesktopAnalysisTask>(`${desktopTasksPath}/${encodeURIComponent(taskId)}`, { signal });
+}
+
+export function resumeDesktopAnalysis(taskId: string, signal?: AbortSignal): Promise<DesktopAnalysisTask> {
+  return requestJson<DesktopAnalysisTask>(
+    `${desktopTasksPath}/${encodeURIComponent(taskId)}/resume`,
+    { method: "POST", signal },
+  );
 }

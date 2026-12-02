@@ -12,6 +12,9 @@ if TYPE_CHECKING:
     from yuki.bus_server.gateway import ConnectionManager, GatewayRuntime
 
 
+SendMessage = Callable[[dict], Awaitable[None]]
+
+
 @dataclass(frozen=True)
 class WsChannelSpec:
     route: str
@@ -20,6 +23,9 @@ class WsChannelSpec:
     queue_factory: Callable[["GatewayRuntime"], asyncio.Queue | None] | None = None
     unregister_queue: Callable[["GatewayRuntime", asyncio.Queue], None] | None = None
     message_handler: Callable[["GatewayRuntime", dict], Awaitable[dict | None]] | None = None
+    streaming_handler: (
+        Callable[["GatewayRuntime", dict, SendMessage], Awaitable[dict | None]] | None
+    ) = None
 
 
 _WS_CHANNELS: dict[str, WsChannelSpec] = {}
@@ -78,6 +84,38 @@ def create_ws_handler(
                 await send(await updates.get())
                 await connections.touch(connection_id)
 
+        async def forward_streaming_requests() -> None:
+            assert spec.streaming_handler is not None
+            requests: asyncio.Queue[dict] = asyncio.Queue(maxsize=32)
+
+            async def receive_requests() -> None:
+                # Keep reading for disconnects while the current request is generating.
+                while True:
+                    message = await websocket.receive_json()
+                    await connections.touch(connection_id)
+                    try:
+                        requests.put_nowait(message)
+                    except asyncio.QueueFull:
+                        async with send_lock:
+                            await websocket.close(code=1008)
+                        return
+
+            async def process_requests() -> None:
+                while True:
+                    reply = await spec.streaming_handler(runtime, await requests.get(), send)
+                    if reply is not None:
+                        await send(reply)
+
+            try:
+                async with asyncio.TaskGroup() as tasks:
+                    processor = tasks.create_task(process_requests())
+                    try:
+                        await receive_requests()
+                    finally:
+                        processor.cancel()
+            except* WebSocketDisconnect:
+                pass
+
         async def handle_requests() -> None:
             assert spec.message_handler is not None
             while True:
@@ -90,11 +128,16 @@ def create_ws_handler(
         try:
             if spec.initial_message is not None:
                 await send(spec.initial_message(runtime))
-            if updates is not None and spec.message_handler is not None:
+            if spec.streaming_handler is not None or (
+                updates is not None and spec.message_handler is not None
+            ):
                 duplex_tasks = [
-                    asyncio.create_task(handle_requests()),
-                    asyncio.create_task(forward_updates()),
+                    asyncio.create_task(
+                        forward_streaming_requests() if spec.streaming_handler else handle_requests(),
+                    ),
                 ]
+                if updates is not None:
+                    duplex_tasks.append(asyncio.create_task(forward_updates()))
                 done, pending = await asyncio.wait(
                     duplex_tasks,
                     return_when=asyncio.FIRST_COMPLETED,

@@ -1,5 +1,6 @@
 from tests.fakes import RecordingCallTracker
 from yuki.cognition.brain.local.compose import LocalComposer, LocalViewBuilder
+from yuki.cognition.context.budget import RequestBudget
 from yuki.cognition.context.snapshot import ContextSnapshot
 from yuki.memory.manager import MemoryManager
 from yuki.memory.store import MemoryStore
@@ -86,3 +87,24 @@ def test_local_view_builder_never_drops_current_utterance_when_budget_is_full():
     )
 
     assert "CURRENT_QUESTION" in view
+
+
+def test_local_request_budgets_system_and_output_before_unrelated_history():
+    model = FakeModel()
+    composer = LocalComposer(
+        model, system_prompt="固定系统提示" * 30, view_builder=LocalViewBuilder(max_tokens=800),
+    )
+    snapshot = ContextSnapshot(
+        summaries=("旧历史记录" * 1000,),
+        recent_turns=tuple(
+            {"kind": "user", "content": f"最近一轮{index}" + "细节" * 200} for index in range(4)
+        ),
+    )
+    assert composer.generate("本次问题", snapshot) == "本地回答"
+    messages, options = model.messages[0]
+
+    assert RequestBudget(800, options["max_new_tokens"]).fits(messages)
+    content = messages[1]["content"]
+    assert "本次问题" in content
+    assert all(f"最近一轮{index}" in content for index in range(4))
+    assert "旧历史记录" not in content

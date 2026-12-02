@@ -4,14 +4,18 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.websockets import WebSocketDisconnect
 
 from yuki.bus import BUS_HEALTH_SERVICE, BusError, BusNode, BusTimeoutError
+from yuki.bus_server.desktop_tasks import DesktopTask, DesktopTasks
 from yuki.bus_server.ws_channels import (
+    SendMessage,
     WsChannelSpec,
     create_ws_handler,
     register_ws_channel,
@@ -29,8 +33,15 @@ from yuki.cognition.local_model_control import LocalChatControl, LocalModelContr
 from yuki.config import Config
 from yuki.topics import Topics
 
+ChatMode = Literal["chat", "desktop_analysis"]
+
 
 class ChatRequest(BaseModel):
+    text: str
+    mode: ChatMode = "chat"
+
+
+class DesktopTaskRequest(BaseModel):
     text: str
 
 
@@ -220,6 +231,41 @@ class ConnectionManager:
                     self._connections.pop(connection_id, None)
 
 
+class _ChatDeltas:
+    """Coalesce incoming deltas while the current connection is busy sending."""
+
+    def __init__(self) -> None:
+        self.ready = asyncio.Event()
+        self._loop = asyncio.get_running_loop()
+        self._lock = threading.Lock()
+        self._text = ""
+        self._reset = False
+        self._truncated = False
+
+    def add(self, text: str, reset: bool) -> None:
+        with self._lock:
+            wake = not self._text and not self._reset
+            if reset:
+                self._text = ""
+                self._reset = True
+                self._truncated = False
+            if not self._truncated:
+                # The terminal always includes the full answer. Keep a slow client's preview bounded.
+                space = 64 * 1024 - len(self._text)
+                self._text += text[:space]
+                self._truncated = len(text) > space
+            if wake and (self._text or self._reset):
+                self._loop.call_soon_threadsafe(self.ready.set)
+
+    def take(self) -> tuple[str, bool]:
+        with self._lock:
+            text, reset = self._text, self._reset
+            self._text = ""
+            self._reset = False
+            self.ready.clear()
+        return text, reset
+
+
 class GatewayRuntime:
     def __init__(
         self,
@@ -239,6 +285,9 @@ class GatewayRuntime:
             retention_s=config.gateway.chat_task_retention_s,
             max_entries=config.gateway.chat_task_max_entries,
         )
+        self.desktop_tasks = DesktopTasks(
+            config.agent_loop.desktop_checkpoint_path, self._run_desktop_task,
+        )
         self._heartbeats: dict[str, dict] = {}
         self._foreground: dict = {}
         self._text_extract: dict = {}
@@ -246,12 +295,14 @@ class GatewayRuntime:
         self._status_queues: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
         self._perception_queues: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
         self._chat_queues: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
+        self._chat_deltas: dict[str, _ChatDeltas] = {}
         self._lock = threading.Lock()
         self._started = False
 
     def start(self) -> None:
         if self._started:
             return
+        self.desktop_tasks.start()
         self._started = True
         self.bus.subscribe(Topics.HEARTBEAT, self.on_heartbeat)
         # 进程心跳由各进程发布在 wire bus（main 进程 health.py 用 remote_bus，
@@ -262,11 +313,14 @@ class GatewayRuntime:
         self.bus.subscribe(Topics.FOCUS_CHANGED, self.on_focus_changed)
         self.bus.subscribe(Topics.SITUATION_UPDATE, self.on_situation_update)
         self.bus.subscribe(Topics.VOICE_TURN, self.on_voice_turn)
+        self.bus.subscribe(Topics.CHAT_DELTA, self.on_chat_delta)
+        self.bus.subscribe(Topics.ASR_PARTIAL, self.on_asr_partial)
         if hasattr(self.bus, "respond"):
             self.bus.respond("health/gateway", lambda payload: self.gateway_health())
 
     def stop(self) -> None:
         self._started = False
+        self.desktop_tasks.close()
 
     def on_heartbeat(self, topic: str, payload: dict) -> None:
         process = str(payload.get("process") or "unknown")
@@ -289,6 +343,21 @@ class GatewayRuntime:
     def on_voice_turn(self, topic: str, payload: dict) -> None:
         del topic
         self._broadcast(self._chat_queues, {"type": "voice_turn", "data": dict(payload)})
+
+    def on_chat_delta(self, topic: str, payload: dict) -> None:
+        del topic
+        request_id = payload.get("request_id")
+        text = payload.get("text")
+        if not isinstance(request_id, str) or not isinstance(text, str):
+            return
+        with self._lock:
+            stream = self._chat_deltas.get(request_id)
+            if stream is not None:
+                stream.add(text, payload.get("reset") is True)
+
+    def on_asr_partial(self, topic: str, payload: dict) -> None:
+        del topic
+        self._broadcast(self._chat_queues, {"type": "asr_partial", "data": dict(payload)})
 
     def register_status_queue(self) -> asyncio.Queue:
         return self._register_queue(self._status_queues)
@@ -496,9 +565,13 @@ class GatewayRuntime:
             timeout_ms=timeout_ms or int(self.config.health.timeout_ms),
         )
 
-    def run_chat(self, text: str) -> dict:
-        task_id = self.tasks.create()
+    def run_chat(self, text: str, *, mode: ChatMode = "chat", stream_task_id: str | None = None) -> dict:
+        task_id = stream_task_id if stream_task_id is not None else self.tasks.create()
         payload = {"text": text, "task_id": task_id}
+        if mode == "desktop_analysis":
+            payload["mode"] = mode
+        if stream_task_id is not None:
+            payload["request_id"] = stream_task_id
         try:
             result = self.request(
                 COGNITION_CHAT_SERVICE,
@@ -514,6 +587,50 @@ class GatewayRuntime:
             }
         return self.tasks.complete(task_id, result)
 
+    async def stream_chat(self, text: str, send: SendMessage) -> dict:
+        task_id = self.tasks.create()
+        stream = _ChatDeltas()
+        with self._lock:
+            self._chat_deltas[task_id] = stream
+
+        async def send_available() -> None:
+            text, reset = stream.take()
+            if text or reset:
+                message = {
+                    "type": "assistant_chunk", "task_id": task_id, "text": text,
+                    "done": False, "status": "streaming",
+                }
+                if reset:
+                    message["reset"] = True
+                await send(message)
+
+        worker = asyncio.create_task(asyncio.to_thread(self.run_chat, text, stream_task_id=task_id))
+        ready = asyncio.create_task(stream.ready.wait())
+        try:
+            while not worker.done():
+                done, _ = await asyncio.wait((worker, ready), return_when=asyncio.FIRST_COMPLETED)
+                if ready in done:
+                    await send_available()
+                    ready = asyncio.create_task(stream.ready.wait())
+            with self._lock:
+                self._chat_deltas.pop(task_id)
+            # Drain accepted deltas before the final reply. Late asynchronous events are discarded.
+            await send_available()
+            return await worker
+        finally:
+            with self._lock:
+                self._chat_deltas.pop(task_id, None)
+            ready.cancel()
+            worker.cancel()
+            await asyncio.gather(ready, worker, return_exceptions=True)
+
+    def _run_desktop_task(self, task_id: str, text: str) -> dict:
+        return self.request(
+            COGNITION_CHAT_SERVICE,
+            {"text": text, "task_id": task_id, "mode": "desktop_analysis", "checkpointed": True},
+            timeout_ms=int(self.config.gateway.chat_task_timeout_s * 1000),
+        )
+
 
 def _error_response(code: str, message: str, status_code: int, details: dict | None = None):
     return JSONResponse(
@@ -522,14 +639,22 @@ def _error_response(code: str, message: str, status_code: int, details: dict | N
     )
 
 
-async def _chat_message_handler(runtime: GatewayRuntime, message: dict) -> dict | None:
+async def _chat_message_handler(
+    runtime: GatewayRuntime, message: dict, send: SendMessage,
+) -> dict | None:
     if message.get("type") == "interrupt":
         task = runtime.tasks.cancel_requested(str(message.get("task_id", "")))
         runtime.bus.publish("chat/interrupt", {"task_id": message.get("task_id")})
         return {"type": "interrupt_ack", "task": task}
     text = str(message.get("text") or message.get("user_input") or "")
     try:
-        task = await asyncio.to_thread(runtime.run_chat, text)
+        request = ChatRequest.model_validate({**message, "text": text})
+        if message.get("stream") is True and request.mode == "chat":
+            task = await runtime.stream_chat(request.text, send)
+        else:
+            task = await asyncio.to_thread(runtime.run_chat, request.text, mode=request.mode)
+    except WebSocketDisconnect:
+        raise
     except Exception as exc:
         return {
             "type": "assistant_chunk",
@@ -537,7 +662,7 @@ async def _chat_message_handler(runtime: GatewayRuntime, message: dict) -> dict 
             "text": "",
             "done": True,
             "status": "failed",
-            "error": str(exc),
+            "error": "不支持的聊天模式" if isinstance(exc, ValidationError) else str(exc),
         }
     result = task.get("result") or {}
     return {
@@ -569,7 +694,7 @@ def _register_default_ws_channels() -> None:
         channel_name="chat",
         queue_factory=lambda runtime: runtime.register_chat_queue(),
         unregister_queue=lambda runtime, q: runtime.unregister_chat_queue(q),
-        message_handler=_chat_message_handler,
+        streaming_handler=_chat_message_handler,
     ))
     register_ws_channel(WsChannelSpec(
         route="/ws/perception",
@@ -676,7 +801,28 @@ def create_gateway_app(
 
     @app.post("/api/chat")
     def chat(request: ChatRequest) -> dict:
-        return runtime.run_chat(request.text)
+        return runtime.run_chat(request.text, mode=request.mode)
+
+    @app.post("/api/chat/desktop-tasks", status_code=202)
+    def create_desktop_task(request: DesktopTaskRequest) -> DesktopTask:
+        text = request.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="请输入桌面分析的问题。")
+        return runtime.desktop_tasks.create(text)
+
+    @app.get("/api/chat/desktop-tasks/{task_id}")
+    def desktop_task(task_id: str) -> DesktopTask:
+        task = runtime.desktop_tasks.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="桌面分析任务不存在。")
+        return task
+
+    @app.post("/api/chat/desktop-tasks/{task_id}/resume", status_code=202)
+    def resume_desktop_task(task_id: str) -> DesktopTask:
+        task = runtime.desktop_tasks.resume(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="桌面分析任务不存在。")
+        return task
 
     @app.get("/api/history/turns")
     def history_turns(limit: int = Query(default=50, ge=1, le=50)) -> dict:

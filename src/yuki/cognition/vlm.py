@@ -168,7 +168,7 @@ class VisualUnderstander:
                 "key_points": list(data.get("key_points", [])),
             }
             if include_can_answer:
-                result["can_answer"] = bool(data.get("can_answer", False))
+                result["can_answer"] = data.get("can_answer") is True
             return result
         except (json.JSONDecodeError, AttributeError):
             logger.warning("vlm output parse failed, degrading")
@@ -229,7 +229,7 @@ class VisualUnderstander:
             }
         if not isinstance(result, dict):
             result = self._parse(result if isinstance(result, str) else "", include_can_answer=True)
-        result["can_answer"] = bool(result.get("can_answer", False))
+        result["can_answer"] = result.get("can_answer") is True
         if cache_key and not result.get("degraded"):
             self._cache.put(cache_key, result)
         return result

@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 from yuki.memory.migration import backup_before_migration
 
 ResponseState = Literal["completed", "failed", "interrupted"]
+MAX_SUMMARY_EVIDENCE_TURNS = 8
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,15 @@ class SegmentSummaryJob:
     last_turn_id: int
     attempt: int
     turns: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class ProjectedSegmentSummary:
+    segment_id: int
+    first_turn_id: int | None
+    last_turn_id: int | None
+    text: str
+    evidence_turn_ids: tuple[int, ...] = ()
 
 
 class TurnStore(Protocol):
@@ -37,8 +47,17 @@ class TurnStore(Protocol):
         reply_to_turn_id: int | None = None,
     ) -> int | None: ...
     def mark_response(self, user_turn_id: int, state: ResponseState) -> None: ...
+    def completed_reply(self, request_id: str, content: str) -> dict | None: ...
     def items(self) -> list[dict]: ...
-    def projection_items(self) -> tuple[list[dict], list[str], list[dict]]: ...
+    def projection_items(
+        self,
+        *,
+        recent_limit: int = 20,
+        summary_limit: int = 16,
+        fallback_limit: int = 8,
+        exclude_turn_id: int | None = None,
+    ) -> tuple[list[dict], list[ProjectedSegmentSummary], list[dict]]: ...
+    def summary_turns(self, segment_id: int, *, limit: int) -> list[dict]: ...
     def close(self) -> None: ...
 
 _THREAD_SCHEMA = """
@@ -88,6 +107,11 @@ CREATE TABLE IF NOT EXISTS thread_turns (
         CHECK (response_state IN ('pending','completed','failed','interrupted')),
     segment_id INTEGER NOT NULL REFERENCES segments(id),
     episode_id INTEGER REFERENCES episodes(id)
+);
+CREATE TABLE IF NOT EXISTS segment_summary_evidence (
+    segment_id INTEGER NOT NULL REFERENCES segments(id),
+    turn_id INTEGER NOT NULL REFERENCES thread_turns(id),
+    PRIMARY KEY (segment_id, turn_id)
 );
 CREATE TABLE IF NOT EXISTS consolidation_runs (
     id INTEGER PRIMARY KEY,
@@ -150,12 +174,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_segments_one_active
 ON segments(thread_id) WHERE state = 'active';
 CREATE INDEX IF NOT EXISTS idx_segments_state
 ON segments(thread_id, state, id);
+CREATE INDEX IF NOT EXISTS idx_segments_summarized
+ON segments(thread_id, id) WHERE state = 'closed' AND summary_state = 'ok';
+CREATE INDEX IF NOT EXISTS idx_segments_fallback
+ON segments(thread_id, id)
+WHERE state = 'closed' AND summary_state IN ('pending', 'running', 'placeholder');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_one_active
 ON episodes(thread_id) WHERE state = 'active';
 CREATE INDEX IF NOT EXISTS idx_episodes_state_activity
 ON episodes(state, last_activity_at);
 CREATE INDEX IF NOT EXISTS idx_thread_turns_thread_id ON thread_turns(thread_id, id);
 CREATE INDEX IF NOT EXISTS idx_thread_turns_episode_id ON thread_turns(episode_id, id);
+CREATE INDEX IF NOT EXISTS idx_thread_turns_request ON thread_turns(request_id)
+WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_turns_reply_to ON thread_turns(reply_to_turn_id)
+WHERE reply_to_turn_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_thread_turns_segment_id ON thread_turns(segment_id, id);
 CREATE INDEX IF NOT EXISTS idx_consolidation_runs_state
 ON consolidation_runs(state, lease_until, updated_at);
@@ -226,6 +259,16 @@ class ThreadTurnStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if request_id is not None:
+                    saved = self._conn.execute(
+                        "SELECT id, content FROM thread_turns WHERE request_id = ? ORDER BY id LIMIT 1",
+                        (request_id,),
+                    ).fetchone()
+                    if saved is not None:
+                        if saved["content"] != content:
+                            raise ValueError("the request already belongs to a different utterance")
+                        self._conn.commit()
+                        return int(saved["id"])
                 segment_id = self._active_segment(at)
                 episode_id = self._active_episode(at)
                 cursor = self._conn.execute(
@@ -273,21 +316,31 @@ class ThreadTurnStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                segment_id = self._active_segment(at)
                 active_episode = self._conn.execute(
                     "SELECT id FROM episodes WHERE thread_id = 1 AND state = 'active'"
                 ).fetchone()
                 episode_id = int(active_episode["id"]) if active_episode is not None else None
                 source = "proactive"
+                request_id = None
                 if reply_to_turn_id is not None:
                     user = self._conn.execute(
-                        "SELECT episode_id FROM thread_turns WHERE id = ? AND role = 'user'",
+                        "SELECT episode_id, request_id FROM thread_turns WHERE id = ? AND role = 'user'",
                         (int(reply_to_turn_id),),
                     ).fetchone()
                     if user is None:
                         raise ValueError(f"unknown user turn: {reply_to_turn_id}")
                     episode_id = user["episode_id"]
+                    request_id = user["request_id"]
                     source = "agent_reply"
+                    if request_id is not None:
+                        saved = self._conn.execute(
+                            "SELECT id FROM thread_turns WHERE reply_to_turn_id = ? ORDER BY id LIMIT 1",
+                            (reply_to_turn_id,),
+                        ).fetchone()
+                        if saved is not None:
+                            self._conn.commit()
+                            return int(saved["id"])
+                segment_id = self._active_segment(at)
                 cursor = self._conn.execute(
                     """
                     INSERT INTO thread_turns (
@@ -312,7 +365,7 @@ class ThreadTurnStore:
                         """
                         UPDATE thread_turns
                         SET response_state = 'completed'
-                        WHERE id = ? AND response_state = 'pending'
+                        WHERE id = ? AND (response_state = 'pending' OR request_id IS NOT NULL)
                         """,
                         (int(reply_to_turn_id),),
                     )
@@ -321,6 +374,26 @@ class ThreadTurnStore:
             except Exception:
                 self._conn.rollback()
                 raise
+
+    def completed_reply(self, request_id: str, content: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT u.content AS utterance, u.id AS user_turn_id, a.id AS agent_turn_id,
+                       a.content AS text, a.ts
+                FROM thread_turns u
+                JOIN thread_turns a ON a.reply_to_turn_id = u.id
+                WHERE u.request_id = ?
+                ORDER BY u.id, a.id LIMIT 1
+                """,
+                (request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        reply = dict(row)
+        if reply.pop("utterance") != content:
+            raise ValueError("the request already belongs to a different utterance")
+        return reply
 
     def add(self, content: str, kind: str, ts: float) -> int:
         if kind == "user":
@@ -334,41 +407,137 @@ class ThreadTurnStore:
             ).fetchall()
         return [self._turn(row) for row in rows]
 
-    def projection_items(self) -> tuple[list[dict], list[str], list[dict]]:
+    def projection_items(
+        self,
+        *,
+        recent_limit: int = 20,
+        summary_limit: int = 16,
+        fallback_limit: int = 8,
+        exclude_turn_id: int | None = None,
+    ) -> tuple[list[dict], list[ProjectedSegmentSummary], list[dict]]:
+        """Read only the raw turns and summary candidates needed for a context snapshot."""
         with self._lock:
             recent_rows = self._conn.execute(
                 """
-                SELECT t.*
-                FROM thread_turns t
-                JOIN segments s ON s.id = t.segment_id
-                WHERE t.thread_id = 1 AND s.state = 'active'
-                ORDER BY t.id DESC
-                """
-            ).fetchall()
-            fallback_rows = self._conn.execute(
-                """
-                SELECT t.*
-                FROM thread_turns t
-                JOIN segments s ON s.id = t.segment_id
-                WHERE t.thread_id = 1
-                  AND s.state = 'closed'
-                  AND s.summary_state IN ('pending', 'running', 'placeholder')
-                ORDER BY t.id DESC
-                """
-            ).fetchall()
-            summary_rows = self._conn.execute(
-                """
-                SELECT summary
-                FROM segments
-                WHERE thread_id = 1 AND state = 'closed' AND summary_state = 'ok'
+                SELECT *
+                FROM thread_turns
+                WHERE thread_id = 1 AND content != ''
+                  AND (? IS NULL OR id != ?)
                 ORDER BY id DESC
-                """
+                LIMIT ?
+                """,
+                (exclude_turn_id, exclude_turn_id, max(0, recent_limit)),
             ).fetchall()
+            fallback_rows = self._fallback_rows(
+                max(0, fallback_limit),
+                before_turn_id=recent_rows[-1]["id"] if recent_rows else None,
+                exclude_turn_id=exclude_turn_id,
+            )
+            summaries = self._projected_summaries(max(0, summary_limit))
         return (
             [self._turn(row) for row in recent_rows],
-            [str(row["summary"]) for row in summary_rows],
+            summaries,
             [self._turn(row) for row in fallback_rows],
         )
+
+    def _projected_summaries(self, limit: int) -> list[ProjectedSegmentSummary]:
+        rows = self._conn.execute(
+            """
+            SELECT s.*, group_concat(e.turn_id) AS evidence_ids
+            FROM (
+                SELECT id, first_turn_id, last_turn_id, summary
+                FROM segments
+                WHERE thread_id = 1 AND state = 'closed' AND summary_state = 'ok'
+                  AND summary IS NOT NULL AND summary != ''
+                ORDER BY id DESC LIMIT ?
+            ) s
+            LEFT JOIN segment_summary_evidence e ON e.segment_id = s.id
+            GROUP BY s.id
+            ORDER BY s.id DESC
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            ProjectedSegmentSummary(
+                segment_id=row["id"],
+                first_turn_id=row["first_turn_id"],
+                last_turn_id=row["last_turn_id"],
+                text=row["summary"],
+                evidence_turn_ids=tuple(sorted(map(int, row["evidence_ids"].split(","))))
+                if row["evidence_ids"] else (),
+            )
+            for row in rows
+        ]
+
+    def summary_turns(self, segment_id: int, *, limit: int) -> list[dict]:
+        """Retrieve cited originals, or a bounded sample for legacy summaries."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT t.id, t.role, t.segment_id, t.ts, substr(t.content, 1, 1024) AS content
+                FROM thread_turns t
+                JOIN segments s ON s.id = t.segment_id
+                WHERE s.id = ? AND s.state = 'closed' AND s.summary_state = 'ok'
+                  AND (
+                      NOT EXISTS (
+                          SELECT 1 FROM segment_summary_evidence WHERE segment_id = s.id
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM segment_summary_evidence
+                          WHERE segment_id = s.id AND turn_id = t.id
+                      )
+                  )
+                ORDER BY t.id ASC
+                LIMIT ?
+                """,
+                (segment_id, limit),
+            ).fetchall()
+        return [self._turn(row) for row in rows]
+
+    def _fallback_rows(
+        self,
+        limit: int,
+        *,
+        before_turn_id: int | None,
+        exclude_turn_id: int | None,
+    ) -> list[sqlite3.Row]:
+        if not limit:
+            return []
+        segments = self._conn.execute(
+            """
+            SELECT id
+            FROM segments
+            WHERE thread_id = 1 AND state = 'closed'
+              AND summary_state IN ('pending', 'running', 'placeholder')
+              AND (? IS NULL OR first_turn_id < ?)
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (before_turn_id, before_turn_id, limit + 1),
+        ).fetchall()
+        rows: list[sqlite3.Row] = []
+        for segment in segments:
+            rows.extend(self._conn.execute(
+                """
+                SELECT *
+                FROM thread_turns
+                WHERE segment_id = ? AND content != ''
+                  AND (? IS NULL OR id < ?) AND (? IS NULL OR id != ?)
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (
+                    segment["id"],
+                    before_turn_id, before_turn_id,
+                    exclude_turn_id, exclude_turn_id,
+                    limit - len(rows),
+                ),
+            ).fetchall())
+            if len(rows) >= limit:
+                break
+        return rows
 
     def claim_segment_summary(
         self,
@@ -447,11 +616,17 @@ class ThreadTurnStore:
         model: str,
         prompt_version: str,
         attempt: int,
+        evidence_turn_ids: tuple[int, ...] = (),
     ) -> None:
         summary = summary.strip()
         if not summary:
             raise ValueError("segment summary must not be empty")
-        with self._lock:
+        if any(type(turn_id) is not int for turn_id in evidence_turn_ids):
+            raise ValueError("segment summary evidence IDs must be integers")
+        evidence = tuple(dict.fromkeys(evidence_turn_ids))
+        if len(evidence) > MAX_SUMMARY_EVIDENCE_TURNS:
+            raise ValueError("segment summary has too many evidence IDs")
+        with self._lock, self._conn:
             cursor = self._conn.execute(
                 """
                 UPDATE segments
@@ -464,9 +639,17 @@ class ThreadTurnStore:
                 (summary, model, prompt_version, int(segment_id), int(attempt)),
             )
             if cursor.rowcount != 1:
-                self._conn.rollback()
                 raise ValueError(f"segment lease is stale: {segment_id}")
-            self._conn.commit()
+            for turn_id in evidence:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO segment_summary_evidence(segment_id, turn_id)
+                    SELECT segment_id, id FROM thread_turns WHERE segment_id = ? AND id = ?
+                    """,
+                    (segment_id, turn_id),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError(f"summary evidence turn {turn_id} is outside segment {segment_id}")
 
     def fail_segment_summary(
         self,

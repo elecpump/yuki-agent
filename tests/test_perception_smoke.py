@@ -249,6 +249,9 @@ def test_perception_agent_retargets_capture_on_focus_change(monkeypatch):
     RecordingMonitor.instances[0].on_change(
         {"app": "chrome", "url": "", "title": "Next", "hwnd": 2002}
     )
+    RecordingMonitor.instances[0].on_change(
+        {"app": "yuki-desktop", "url": "", "title": "Yuki", "hwnd": 3003}
+    )
 
     assert capture.updates == [2002]
     assert bus.published[-1] == (
@@ -261,6 +264,10 @@ def test_perception_agent_retargets_capture_on_focus_change(monkeypatch):
             "content_ready_deferred": True,
         },
     )
+    RecordingMonitor.instances[0].on_change(
+        {"app": "notepad", "url": "", "title": "Other", "hwnd": 4004}
+    )
+    assert capture.updates == [2002, 4004]
     agent.teardown()
 
 

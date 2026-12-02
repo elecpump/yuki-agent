@@ -1,11 +1,14 @@
 import { Button, Tooltip } from "antd";
-import { useState, type KeyboardEvent } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
+import type { ChatMode } from "../../api/ws/types";
 import type { VoiceStatus } from "../../types/api";
 
 interface ChatInputProps {
   disabled: boolean;
   disabledReason?: string;
-  onSend: (text: string) => boolean;
+  desktopDisabled?: boolean;
+  desktopDisabledReason?: string;
+  onSend: (text: string, mode?: ChatMode) => boolean | Promise<boolean>;
   voiceStatus: VoiceStatus | null;
   voicePending: boolean;
   voiceError: string | null;
@@ -46,6 +49,8 @@ function hotkeyHint(status: VoiceStatus | null): string | undefined {
 export function ChatInput({
   disabled,
   disabledReason,
+  desktopDisabled = disabled,
+  desktopDisabledReason,
   onSend,
   voiceStatus,
   voicePending,
@@ -53,6 +58,9 @@ export function ChatInput({
   onToggleVoice,
 }: ChatInputProps) {
   const [value, setValue] = useState("");
+  const [desktopAnalysis, setDesktopAnalysis] = useState(false);
+  const draftRevision = useRef(0);
+  const sendDisabled = desktopAnalysis ? desktopDisabled : disabled;
   const voiceActive = Boolean(voiceStatus?.active);
   const voiceDisabled =
     voicePending || !voiceStatus?.available || voiceStatus.state === "tts";
@@ -60,13 +68,24 @@ export function ChatInput({
   const voiceTooltipText = voiceTooltip(voiceStatus, voiceError);
 
   const send = () => {
-    if (onSend(value)) setValue("");
+    if (sendDisabled || !value.trim()) return;
+    const submitted = value;
+    const revision = draftRevision.current;
+    const finish = (accepted: boolean) => {
+      if (accepted && draftRevision.current === revision) {
+        setValue("");
+        setDesktopAnalysis(false);
+      }
+    };
+    const sent = desktopAnalysis ? onSend(submitted, "desktop_analysis") : onSend(submitted);
+    if (typeof sent === "boolean") finish(sent);
+    else void sent.then(finish);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (!disabled) send();
+      send();
     }
   };
 
@@ -76,12 +95,27 @@ export function ChatInput({
         <div className="composer-box">
           <textarea
             aria-label="给 Yuki 发消息"
-            placeholder="和 Yuki 说点什么…"
+            placeholder={desktopAnalysis ? "询问当前屏幕上的内容…" : "和 Yuki 说点什么…"}
             value={value}
             rows={1}
-            onChange={(event) => setValue(event.target.value)}
+            onChange={(event) => {
+              draftRevision.current += 1;
+              setValue(event.target.value);
+            }}
             onKeyDown={onKeyDown}
           />
+          <Button
+            type="text"
+            className="desktop-analysis-button"
+            aria-pressed={desktopAnalysis}
+            title="结合当前屏幕和公开记忆进行云端分析"
+            onClick={() => {
+              draftRevision.current += 1;
+              setDesktopAnalysis((selected) => !selected);
+            }}
+          >
+            桌面分析
+          </Button>
           <Tooltip title={voiceTooltipText}>
             <span>
               <Button
@@ -98,13 +132,14 @@ export function ChatInput({
               </Button>
             </span>
           </Tooltip>
-          <Button type="primary" disabled={disabled || !value.trim()} onClick={send}>
+          <Button type="primary" disabled={sendDisabled || !value.trim()} onClick={send}>
             发送
           </Button>
         </div>
         <div className="composer-hint">
-          {disabledReason
+          {(desktopAnalysis ? desktopDisabledReason : disabledReason)
             || voiceError
+            || (desktopAnalysis && "本条消息将结合当前屏幕和公开记忆进行云端分析")
             || voiceHint(voiceStatus)
             || hotkeyHint(voiceStatus)
             || "Enter 发送 · Shift + Enter 换行 · Ctrl + Shift + Space 语音"}

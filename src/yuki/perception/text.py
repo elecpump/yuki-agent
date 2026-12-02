@@ -56,10 +56,13 @@ def _evidence(
     }
     hwnd = _int_or_none(payload.get("hwnd"))
     frame_id = _int_or_none(payload.get("frame_id"))
+    frame_ts = payload.get("frame_ts")
     if hwnd is not None:
         result["hwnd"] = hwnd
     if frame_id is not None:
         result["frame_id"] = frame_id
+    if type(frame_ts) in (int, float) and 0 < frame_ts < float("inf"):
+        result["frame_ts"] = frame_ts
     return result
 
 
@@ -164,10 +167,13 @@ class UiaTextProvider:
             return None
         if not text:
             return None
+        observation = {
+            key: value for key, value in payload.items() if key not in {"frame_id", "frame_ts"}
+        }
         return _evidence(
             source=self.name,
             text=text,
-            payload=payload,
+            payload=observation,
             confidence=0.75,
             max_chars=self._max_chars,
         )
@@ -214,6 +220,13 @@ class OcrTextProvider:
         frame = frame or self._frame_for_payload(payload)
         if not frame or not frame.get("png"):
             return None
+        capture = {
+            **payload, "hwnd": frame.get("hwnd"),
+            "frame_id": frame.get("frame_id"), "frame_ts": frame.get("ts"),
+        }
+        if payload.get("hwnd") != capture["hwnd"]:
+            capture.pop("title", None)
+            capture.pop("url", None)
         future = self._executor.submit(self._recognize, frame["png"])
         try:
             text = future.result(timeout=self._timeout_s)
@@ -221,7 +234,7 @@ class OcrTextProvider:
             future.cancel()
             return _evidence(
                 source=self.name,
-                payload=payload,
+                payload=capture,
                 degraded=True,
                 reason="ocr_timeout",
                 max_chars=self._max_chars,
@@ -235,7 +248,7 @@ class OcrTextProvider:
         return _evidence(
             source=self.name,
             text=text,
-            payload=payload,
+            payload=capture,
             confidence=0.55,
             max_chars=self._max_chars,
         )
@@ -291,18 +304,33 @@ class TextExtractorChain:
         if frame:
             payload.setdefault("frame_id", frame.get("frame_id"))
             payload.setdefault("hwnd", frame.get("hwnd"))
+            payload.setdefault("frame_ts", frame.get("ts"))
+        timed_out = False
+        degraded = None
         for provider in self._providers:
-            result = self._extract_with_timeout(provider, payload, frame)
+            result, provider_timed_out = self._extract_with_timeout(provider, payload, frame)
+            timed_out = timed_out or provider_timed_out
             if result is None:
                 continue
-            if result.get("text") or result.get("degraded"):
+            if result.get("text"):
                 self._last_provider = provider.name
+                return result
+            if result.get("degraded"):
+                if result.get("reason") in {"ocr_timeout", "text_timeout"}:
+                    timed_out = True
+                    degraded = (provider.name, result)
+                elif degraded is None:
+                    degraded = (provider.name, result)
+        if degraded is not None:
+            provider_name, result = degraded
+            if not timed_out or result.get("reason") in {"ocr_timeout", "text_timeout"}:
+                self._last_provider = provider_name
                 return result
         return _evidence(
             source="none",
             payload=payload,
             degraded=True,
-            reason="no_text",
+            reason="text_timeout" if timed_out else "no_text",
             max_chars=self._config.max_chars,
         )
 
@@ -311,7 +339,7 @@ class TextExtractorChain:
         provider: TextProvider,
         payload: dict,
         frame: dict | None,
-    ) -> dict | None:
+    ) -> tuple[dict | None, bool]:
         timeout_s = getattr(provider, "timeout_ms", None)
         timeout_s = (
             float(timeout_s) / 1000.0
@@ -320,14 +348,14 @@ class TextExtractorChain:
         )
         future = self._provider_executor.submit(provider.extract, payload, frame)
         try:
-            return future.result(timeout=timeout_s)
+            return future.result(timeout=timeout_s), False
         except TimeoutError:
             future.cancel()
             self._provider_timeouts[provider.name] = (
                 self._provider_timeouts.get(provider.name, 0) + 1
             )
             logger.warning("text provider timed out", provider=provider.name)
-            return None
+            return None, True
 
     def health(self) -> dict:
         return {

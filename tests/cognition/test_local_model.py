@@ -1,3 +1,4 @@
+import threading
 import types
 
 import pytest
@@ -63,3 +64,40 @@ def test_unload_clears_loaded_model_and_allows_retry():
     assert model._model is None
     assert model._tokenizer is None
     assert model._gate.can_load() is True
+
+
+def test_hf_streamer_skips_prompt_and_stops_after_cancellation():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    cancelled = threading.Event()
+    output = []
+    tokens = []
+
+    class Tokenizer:
+        def __call__(self, prompt, *, return_tensors):
+            return {"input_ids": torch.tensor([[0]])}
+
+        def decode(self, input_ids, **kwargs):
+            return "".join("问你好"[token] for token in input_ids)
+
+    class Model:
+        def generate(self, *, input_ids, streamer, stopping_criteria, **kwargs):
+            streamer.put(input_ids)
+            for token in (1, 2):
+                tokens.append(token)
+                streamer.put(torch.tensor([token]))
+                if stopping_criteria(input_ids, None).item():
+                    break
+            streamer.end()
+
+    def on_text(text):
+        output.append(text)
+        cancelled.set()
+
+    model = LocalChatModel(model=Model(), tokenizer=Tokenizer())
+    model.generate_stream(
+        [{"role": "user", "content": "问"}], on_text=on_text, cancelled=cancelled
+    )
+
+    assert output == ["你"]
+    assert tokens == [1]

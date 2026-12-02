@@ -1,5 +1,8 @@
+import json
+
 from tests.fakes import RecordingCallTracker
 from yuki.cognition.brain.local.router import GateRoute, LocalRouter
+from yuki.cognition.context.budget import RequestBudget
 
 
 class FakeModel:
@@ -92,6 +95,20 @@ def test_invalid_json_retries_then_cloud():
     assert decision.route == GateRoute.CLOUD
     assert decision.reason == "router_failed"
     assert len(model.messages) == 2
+
+
+def test_router_preserves_json_and_total_budget_when_it_retries_long_input():
+    model = FakeModel("bad json", '{"route":"local","confidence":0.91}')
+    router = LocalRouter(model)
+
+    assert router.route("请求开头" + '中英文"\\\n' * 1000 + "最后约束").route == GateRoute.LOCAL
+
+    assert len(model.messages) == 2
+    for request, options in model.messages:
+        assert RequestBudget(1200, options["max_new_tokens"]).fits(request)
+        user_data = json.loads(request[1]["content"])
+        assert user_data["utterance"].startswith("请求开头")
+        assert user_data["utterance"].endswith("最后约束")
 
 
 def test_router_prompt_requests_signal_fields():

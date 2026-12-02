@@ -1,22 +1,46 @@
-import pytest
+import json
 
-from yuki.cognition.l2.client import CloudError
-from yuki.cognition.l2.loop import AgentLoop, CRISIS_SYSTEM_PROMPT, make_summarize
+import pytest
+from pydantic import BaseModel
+
+from yuki.cognition.context.budget import RequestBudget
+from yuki.cognition.l2.client import CloudClient, CloudError
+from yuki.cognition.l2.loop import (
+    CLOUD_REPLY_MAX_TOKENS,
+    CLOUD_REQUEST_MAX_TOKENS,
+    CRISIS_SYSTEM_PROMPT,
+    AgentLoop,
+    make_summarize,
+)
 from yuki.functions.registry import FunctionRegistry
+
+
+@pytest.fixture(params=["native", "langgraph"])
+def loop_type(request):
+    if request.param == "langgraph":
+        pytest.importorskip("langgraph")
+        from yuki.cognition.l2.langgraph_loop import LangGraphAgentLoop
+
+        return LangGraphAgentLoop
+    return AgentLoop
 
 
 class TurnClient:
     def __init__(self, responses: list[dict]) -> None:
         self._responses = list(responses)
         self.calls: list[tuple[list[dict], list[dict] | None, float | None]] = []
+        self.output_limits: list[int | None] = []
 
     def chat(
         self,
         messages: list[dict],
         tools: list[dict] | None = None,
         timeout_s: float | None = None,
+        *,
+        max_tokens: int | None = None,
     ) -> dict:
         self.calls.append((messages, tools, timeout_s))
+        self.output_limits.append(max_tokens)
         return self._responses.pop(0)
 
 
@@ -35,9 +59,9 @@ def _tool_call(arguments: str = "{}") -> dict:
     }
 
 
-def test_run_returns_single_final_reply() -> None:
+def test_run_returns_single_final_reply(loop_type) -> None:
     client = TurnClient([_message("你好呀")])
-    loop = AgentLoop(client, FunctionRegistry(), system_prompt="你是测试助手")
+    loop = loop_type(client, FunctionRegistry(), system_prompt="你是测试助手")
 
     result = loop.run("你好")
 
@@ -57,14 +81,81 @@ def test_run_returns_single_final_reply() -> None:
     assert timeout_s is not None and 0 < timeout_s <= 15.0
 
 
-def test_run_executes_tool_and_returns_later_final_reply() -> None:
+def test_streaming_tool_round_retracts_draft_and_assembles_tool_fragments(loop_type) -> None:
+    class Query(BaseModel):
+        term: str
+
+    queries = []
+    received = []
+    registry = FunctionRegistry()
+
+    @registry.tool("search.notes", description="Search notes", params=Query)
+    def search(query):
+        queries.append(query.term)
+        return query.term
+
+    def chunk(delta, *, finish=None):
+        return {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+    def stream_post(_url, _headers, payload, _timeout):
+        messages = payload["messages"]
+        if len(messages) == 2:
+            yield chunk({"content": "Let me check."})
+            assert received == ["Let me check."]
+            yield chunk({"tool_calls": [
+                {"index": 1, "id": "call-1", "function": {"name": "search_", "arguments": "{"}},
+                {"index": 0, "id": "call-0", "function": {"name": "search_notes", "arguments": "{"}},
+            ]})
+            assert received == ["Let me check.", ""]
+            yield chunk({
+                "content": "Hidden tool-round prose",
+                "tool_calls": [
+                    {"index": 0, "function": {"arguments": '"term": "first"}'}},
+                    {"index": 1, "function": {"name": "notes", "arguments": '"term": "second"}'}},
+                ],
+            })
+            yield chunk({}, finish="tool_calls")
+        else:
+            assert [message["tool_call_id"] for message in messages[-2:]] == ["call-0", "call-1"]
+            assert received == ["Let me check.", ""]
+            assert queries == ["first", "second"]
+            yield chunk({"content": "Found "})
+            assert received[-1] == "Found "
+            yield chunk({"content": "both."})
+            yield chunk({}, finish="stop")
+
+    client = CloudClient("https://api.example.com/v1", "test", stream_post=stream_post)
+    loop = loop_type(client, registry, system_prompt="test")
+
+    result = loop.run("Look for two notes", on_delta=received.append)
+
+    assert received == ["Let me check.", "", "Found ", "both."]
+    assert result["text"] == "Found both."
+    assert result["steps"] == 2
+
+
+def test_truncated_stream_does_not_commit_partial_text(loop_type) -> None:
+    received = []
+
+    def stream_post(_url, _headers, _payload, _timeout):
+        yield {"choices": [{"index": 0, "delta": {"content": "Only partial"}}]}
+
+    client = CloudClient("https://api.example.com/v1", "test", stream_post=stream_post)
+    loop = loop_type(client, system_prompt="test")
+
+    with pytest.raises(CloudError, match="ended without a completion"):
+        loop.run("question", on_delta=received.append)
+    assert received == ["Only partial"]
+
+
+def test_run_executes_tool_and_returns_later_final_reply(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
         _message("", [_tool_call()]),
         _message("最终回答"),
     ])
-    loop = AgentLoop(client, registry, system_prompt="测试")
+    loop = loop_type(client, registry, system_prompt="测试")
 
     result = loop.run("查一下")
 
@@ -76,7 +167,7 @@ def test_run_executes_tool_and_returns_later_final_reply() -> None:
     assert '"ok": true' in second_messages[-1]["content"]
 
 
-def test_loop_dispatches_wire_named_tool_call_to_dotted_tool() -> None:
+def test_loop_dispatches_wire_named_tool_call_to_dotted_tool(loop_type) -> None:
     registry = FunctionRegistry()
     calls: list[str] = []
     registry.tool("memory.write", description="写入记忆", params=None)(
@@ -88,7 +179,7 @@ def test_loop_dispatches_wire_named_tool_call_to_dotted_tool() -> None:
         "function": {"name": "memory_write", "arguments": "{}"},
     }
     client = TurnClient([_message("", [tool_call]), _message("写好了")])
-    loop = AgentLoop(client, registry, system_prompt="测试")
+    loop = loop_type(client, registry, system_prompt="测试")
 
     result = loop.run("记住我喜欢蓝色")
 
@@ -99,7 +190,7 @@ def test_loop_dispatches_wire_named_tool_call_to_dotted_tool() -> None:
     assert schemas == {"memory_write"}
 
 
-def test_crisis_blocks_hallucinated_tool_call_without_dispatch() -> None:
+def test_crisis_blocks_hallucinated_tool_call_without_dispatch(loop_type) -> None:
     dispatched: list[str] = []
     transitions: list[str] = []
     registry = FunctionRegistry()
@@ -110,7 +201,7 @@ def test_crisis_blocks_hallucinated_tool_call_without_dispatch() -> None:
         _message("让我查一下", [_tool_call()]),
         _message("请立即联系身边可信任的人。"),
     ])
-    loop = AgentLoop(client, registry, system_prompt="普通提示")
+    loop = loop_type(client, registry, system_prompt="普通提示")
 
     result = loop.run(
         "我不想活了",
@@ -126,7 +217,7 @@ def test_crisis_blocks_hallucinated_tool_call_without_dispatch() -> None:
     assert "crisis_tool_calls_blocked" in client.calls[1][0][-1]["content"]
 
 
-def test_invalid_tool_arguments_return_error_without_dispatch() -> None:
+def test_invalid_tool_arguments_return_error_without_dispatch(loop_type) -> None:
     dispatched: list[str] = []
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(
@@ -136,7 +227,7 @@ def test_invalid_tool_arguments_return_error_without_dispatch() -> None:
         _message("", [_tool_call("{invalid")]),
         _message("参数有误，无法执行。"),
     ])
-    loop = AgentLoop(client, registry, system_prompt="测试")
+    loop = loop_type(client, registry, system_prompt="测试")
 
     result = loop.run("执行")
 
@@ -145,7 +236,7 @@ def test_invalid_tool_arguments_return_error_without_dispatch() -> None:
     assert "invalid_tool_arguments" in client.calls[1][0][-1]["content"]
 
 
-def test_tool_loop_emits_only_one_transition() -> None:
+def test_tool_loop_emits_only_one_transition(loop_type) -> None:
     transitions: list[str] = []
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
@@ -154,7 +245,7 @@ def test_tool_loop_emits_only_one_transition() -> None:
         _message("第二次查询", [_tool_call()]),
         _message("完成"),
     ])
-    loop = AgentLoop(client, registry, system_prompt="测试")
+    loop = loop_type(client, registry, system_prompt="测试")
 
     result = loop.run("查询", on_transition=transitions.append)
 
@@ -162,18 +253,20 @@ def test_tool_loop_emits_only_one_transition() -> None:
     assert transitions == ["第一次查询"]
 
 
-def test_interrupt_during_model_call_discards_final_reply() -> None:
+def test_interrupt_during_model_call_discards_final_reply(loop_type) -> None:
     interrupted = False
 
     class InterruptingClient(TurnClient):
-        def chat(self, messages, tools=None, timeout_s=None):
+        def chat(self, messages, tools=None, timeout_s=None, *, max_tokens=None):
             nonlocal interrupted
-            response = super().chat(messages, tools=tools, timeout_s=timeout_s)
+            response = super().chat(
+                messages, tools=tools, timeout_s=timeout_s, max_tokens=max_tokens
+            )
             interrupted = True
             return response
 
     client = InterruptingClient([_message("过期回复")])
-    loop = AgentLoop(client, FunctionRegistry(), system_prompt="测试")
+    loop = loop_type(client, FunctionRegistry(), system_prompt="测试")
 
     result = loop.run("你好", interrupt_check=lambda: interrupted)
 
@@ -185,10 +278,10 @@ def test_interrupt_during_model_call_discards_final_reply() -> None:
     }
 
 
-def test_interrupt_at_final_return_boundary_discards_stale_reply() -> None:
+def test_interrupt_at_final_return_boundary_discards_stale_reply(loop_type) -> None:
     checks = iter([False, False, True])
     client = TurnClient([_message("过期回复")])
-    loop = AgentLoop(client, FunctionRegistry(), system_prompt="测试")
+    loop = loop_type(client, FunctionRegistry(), system_prompt="测试")
 
     result = loop.run("你好", interrupt_check=lambda: next(checks))
 
@@ -200,14 +293,14 @@ def test_interrupt_at_final_return_boundary_discards_stale_reply() -> None:
     }
 
 
-def test_tool_result_is_truncated_before_next_model_call() -> None:
+def test_tool_result_is_truncated_before_next_model_call(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "长" * 5000)
     client = TurnClient([
         _message("", [_tool_call()]),
         _message("完成"),
     ])
-    loop = AgentLoop(
+    loop = loop_type(
         client,
         registry,
         system_prompt="测试",
@@ -217,14 +310,14 @@ def test_tool_result_is_truncated_before_next_model_call() -> None:
     loop.run("查询")
 
     tool_content = client.calls[1][0][-1]["content"]
-    assert len(tool_content) <= 120
-    assert "已截断" in tool_content
+    assert len(tool_content) <= 100
+    assert json.loads(tool_content)["truncated"] is True
 
 
-def test_reply_returned_after_deadline_is_discarded() -> None:
+def test_reply_returned_after_deadline_is_discarded(loop_type) -> None:
     ticks = iter([0.0, 0.0, 0.0, 2.0])
     client = TurnClient([_message("过期回复")])
-    loop = AgentLoop(
+    loop = loop_type(
         client,
         FunctionRegistry(),
         system_prompt="测试",
@@ -243,7 +336,7 @@ def test_reply_returned_after_deadline_is_discarded() -> None:
     assert client.calls[0][2] == 1.0
 
 
-def test_compaction_folds_only_older_completed_tool_pairs() -> None:
+def test_compaction_folds_only_older_completed_tool_pairs(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
@@ -251,7 +344,7 @@ def test_compaction_folds_only_older_completed_tool_pairs() -> None:
         _message("", [_tool_call()]),
         _message("完成"),
     ])
-    loop = AgentLoop(
+    loop = loop_type(
         client,
         registry,
         system_prompt="测试",
@@ -263,6 +356,7 @@ def test_compaction_folds_only_older_completed_tool_pairs() -> None:
 
     assert result["text"] == "完成"
     final_messages = client.calls[2][0]
+    assert final_messages[1] == client.calls[0][0][1]
     summary_index = next(
         index
         for index, message in enumerate(final_messages)
@@ -273,7 +367,39 @@ def test_compaction_folds_only_older_completed_tool_pairs() -> None:
     assert final_messages[summary_index + 2]["role"] == "tool"
 
 
-def test_compaction_is_skipped_when_deadline_cannot_cover_summary_timeout() -> None:
+def test_request_eviction_keeps_question_and_complete_newest_tool_group(loop_type) -> None:
+    registry = FunctionRegistry()
+    registry.tool("echo", description="回显", params=None)(lambda _: "结果" * 6000)
+    responses = [
+        _message("", [{**_tool_call(), "id": str(step)}]) for step in range(7)
+    ] + [_message("完成")]
+    client = TurnClient(responses)
+    loop = loop_type(client, registry, system_prompt="合成的系统指令" * 80, max_steps=8)
+
+    assert loop.run("QUERY_MARKER")["text"] == "完成"
+    budget = RequestBudget(CLOUD_REQUEST_MAX_TOKENS, CLOUD_REPLY_MAX_TOKENS)
+    assert all(budget.fits(messages, tools) for messages, tools, _ in client.calls)
+    assert client.output_limits == [CLOUD_REPLY_MAX_TOKENS] * len(client.calls)
+    final_messages = client.calls[-1][0]
+    assert "QUERY_MARKER" in final_messages[1]["content"]
+    assert len(final_messages) < 2 + 7 * 2
+    assert final_messages[-2]["tool_calls"][0]["id"] == final_messages[-1]["tool_call_id"] == "6"
+    for request, _, _ in client.calls:
+        for left, right in zip(request[2::2], request[3::2], strict=True):
+            assert left["tool_calls"][0]["id"] == right["tool_call_id"]
+
+
+def test_irreducible_request_does_not_dispatch_to_cloud(loop_type) -> None:
+    client = TurnClient([])
+    loop = loop_type(client, FunctionRegistry(), system_prompt="固定指令" * 5000)
+
+    with pytest.raises(CloudError, match="request budget"):
+        loop.run("问题")
+
+    assert client.calls == []
+
+
+def test_compaction_is_skipped_when_deadline_cannot_cover_summary_timeout(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
@@ -282,7 +408,7 @@ def test_compaction_is_skipped_when_deadline_cannot_cover_summary_timeout() -> N
         _message("完成"),
     ])
     summaries: list[list[str]] = []
-    loop = AgentLoop(
+    loop = loop_type(
         client,
         registry,
         system_prompt="测试",
@@ -298,7 +424,7 @@ def test_compaction_is_skipped_when_deadline_cannot_cover_summary_timeout() -> N
     assert summaries == []
 
 
-def test_compaction_time_is_deducted_from_next_model_timeout() -> None:
+def test_compaction_time_is_deducted_from_next_model_timeout(loop_type) -> None:
     class Clock:
         now = 0.0
 
@@ -318,7 +444,7 @@ def test_compaction_time_is_deducted_from_next_model_timeout() -> None:
         clock.now += 2.0
         return "摘要"
 
-    loop = AgentLoop(
+    loop = loop_type(
         client,
         registry,
         system_prompt="测试",
@@ -333,7 +459,7 @@ def test_compaction_time_is_deducted_from_next_model_timeout() -> None:
     assert client.calls[2][2] == 8.0
 
 
-def test_interrupt_after_compaction_prevents_next_model_call() -> None:
+def test_interrupt_after_compaction_prevents_next_model_call(loop_type) -> None:
     interrupted = False
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
@@ -347,7 +473,7 @@ def test_interrupt_after_compaction_prevents_next_model_call() -> None:
         interrupted = True
         return "摘要"
 
-    loop = AgentLoop(
+    loop = loop_type(
         client,
         registry,
         system_prompt="测试",

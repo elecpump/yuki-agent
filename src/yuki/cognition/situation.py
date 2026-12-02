@@ -1,4 +1,5 @@
 import time
+from hashlib import sha256
 from typing import Callable
 
 
@@ -25,8 +26,13 @@ def cache_key_for(observation: dict) -> str:
     return f"{source_id}|{scroll_band(scroll_percent)}"
 
 
-def deep_cache_key_for(observation: dict) -> str:
-    return source_id_for(observation)
+def deep_cache_key_for(
+    observation: dict, *, image_fingerprint: str, question: str | None = None,
+) -> str:
+    key = f"{source_id_for(observation)}|image:{image_fingerprint}"
+    if question is None:
+        return key
+    return f"{key}|question:{sha256(question.encode('utf-8')).hexdigest()}"
 
 
 def _int_or_none(value) -> int | None:

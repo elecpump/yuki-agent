@@ -2,8 +2,8 @@ import sqlite3
 
 import pytest
 
-from yuki.cognition.context.store import ThreadTurnStore
 from yuki.cognition.context.snapshot import ContextProjector
+from yuki.cognition.context.store import ThreadTurnStore
 from yuki.cognition.context.working import WorkingContext
 from yuki.memory.store import MemoryStore
 
@@ -26,6 +26,23 @@ def test_thread_turns_survive_store_restart(tmp_path):
         assert turns[1]["response_state"] == "completed"
     finally:
         reopened.close()
+
+
+def test_request_id_reuses_user_and_reply_turns(tmp_path):
+    store = ThreadTurnStore(tmp_path / "memory.db")
+    try:
+        user_id = store.add_user("同一项任务", at=100.0, request_id="desktop-task")
+        assert store.add_user("同一项任务", at=101.0, request_id="desktop-task") == user_id
+        with pytest.raises(ValueError, match="different utterance"):
+            store.add_user("另一项任务", at=101.0, request_id="desktop-task")
+        reply_id = store.add_agent("原始回复", at=102.0, reply_to_turn_id=user_id)
+        assert store.add_agent("重复回复", at=103.0, reply_to_turn_id=user_id) == reply_id
+        assert store.completed_reply("desktop-task", "同一项任务") == {
+            "user_turn_id": user_id, "agent_turn_id": reply_id, "text": "原始回复", "ts": 102.0,
+        }
+        assert len(store.items()) == 2
+    finally:
+        store.close()
 
 
 def test_segment_length_and_episode_idle_are_independent_boundaries(tmp_path):
@@ -196,8 +213,13 @@ def test_closed_segment_can_be_claimed_and_completed_with_persistent_summary(tmp
     )
 
     snapshot = ContextProjector().build(context)
-    assert snapshot.summaries == ("用户提出第一问，agent 已回答。",)
+    assert snapshot.summaries == ()
+    assert [turn["content"] for turn in snapshot.recent_turns] == ["第一答", "第一问"]
     assert snapshot.fallback_turns == ()
+    # Keep the summary when its segment is only partially covered by recent turns.
+    assert ContextProjector(max_turns=1).build(context).summaries == (
+        "用户提出第一问，agent 已回答。",
+    )
     context.close()
 
 
@@ -222,10 +244,55 @@ def test_segment_summary_failures_retry_then_keep_raw_placeholder_fallback(tmp_p
     )
 
     assert store.claim_segment_summary() is None
-    snapshot = ContextProjector().build(context)
+    snapshot = ContextProjector(max_turns=0).build(context)
     assert snapshot.summaries == ()
     assert [turn["content"] for turn in snapshot.fallback_turns] == ["必须保留的原文"]
     context.close()
+
+
+def test_projection_items_limit_database_results_independently(tmp_path):
+    store = ThreadTurnStore(tmp_path / "thread.db", segment_max_turns=2)
+    for index in range(80):
+        store.add_user(f"原文 {index}", at=float(index))
+    for index in range(20):
+        job = store.claim_segment_summary(at=100.0)
+        assert job is not None
+        store.complete_segment_summary(
+            job.segment_id, f"摘要 {index}", model="fake", prompt_version="v1",
+            attempt=job.attempt,
+        )
+
+    recent, summaries, fallback = store.projection_items(
+        recent_limit=4, summary_limit=3, fallback_limit=5, exclude_turn_id=80,
+    )
+
+    assert [turn["id"] for turn in recent] == [79, 78, 77, 76]
+    assert [summary.text for summary in summaries] == ["摘要 19", "摘要 18", "摘要 17"]
+    assert [turn["id"] for turn in fallback] == [75, 74, 73, 72, 71]
+    store.close()
+
+
+def test_invalid_summary_evidence_does_not_commit_or_consume_the_lease(tmp_path):
+    store = ThreadTurnStore(tmp_path / "thread.db", segment_max_turns=1)
+    source_id = store.add_user("闭合段", at=100.0)
+    other_id = store.add_user("另一段", at=101.0)
+    job = store.claim_segment_summary(at=102.0)
+    assert job is not None
+    with pytest.raises(ValueError, match="outside segment"):
+        store.complete_segment_summary(
+            job.segment_id, "不正确关联", model="fake", prompt_version="v2",
+            attempt=job.attempt, evidence_turn_ids=(source_id, other_id),
+        )
+    store.complete_segment_summary(
+        job.segment_id, "正确关联", model="fake", prompt_version="v2",
+        attempt=job.attempt, evidence_turn_ids=(source_id,),
+    )
+
+    _, summaries, _ = store.projection_items()
+
+    assert summaries[0].evidence_turn_ids == (source_id,)
+    assert summaries[0].text == "正确关联"
+    store.close()
 
 
 def test_segment_summary_claim_uses_database_lease_and_reclaims_after_expiry(tmp_path):

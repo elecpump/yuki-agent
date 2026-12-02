@@ -5,9 +5,12 @@ from enum import StrEnum
 
 from yuki.cognition.brain.classifier import VALID_EMOTION_VALUES
 from yuki.cognition.call_tracker import CallTracker
+from yuki.cognition.context.budget import RequestBudget, compact_json, content_size, fit_text
 from yuki.logger import get_logger
 
 logger = get_logger("yuki.cognition.brain.local.router")
+ROUTER_REPLY_TOKENS = 60
+ROUTER_RETRY_PROMPT = "上一次输出无效。只输出一个严格 JSON 对象，不要解释。"
 
 
 class GateRoute(StrEnum):
@@ -56,26 +59,23 @@ class LocalRouter:
             self._model.warmup()
 
     def route(self, text: str, *, snapshot=None, situation: dict | None = None) -> RouterDecision:
-        messages = self._messages(text, snapshot=snapshot, situation=situation)
         raw = ""
         for attempt in range(max(0, self._retry) + 1):
+            messages = self._messages(
+                text, snapshot=snapshot, situation=situation, retry=attempt > 0
+            )
+            if messages is None:
+                break
             try:
                 with self._model_call_tracker():
                     raw = self._model.generate(
                         messages,
-                        max_new_tokens=60,
+                        max_new_tokens=ROUTER_REPLY_TOKENS,
                         timeout_ms=self._timeout_ms,
                     )
                     return self._parse_and_validate(raw)
             except Exception:
                 logger.warning("local router failed", attempt=attempt, raw=raw, exc_info=True)
-                messages = [
-                    *messages,
-                    {
-                        "role": "user",
-                        "content": "上一次输出无效。只输出一个严格 JSON 对象，不要解释。",
-                    },
-                ]
         return RouterDecision.cloud("router_failed")
 
     def _model_call_tracker(self):
@@ -83,27 +83,15 @@ class LocalRouter:
             return nullcontext()
         return self._model_registry.track_call(self._model_name)
 
-    def _messages(self, text: str, *, snapshot=None, situation: dict | None = None) -> list[dict]:
-        recent = []
-        if snapshot is not None:
-            for turn in list(getattr(snapshot, "recent_turns", ()) or ())[:3]:
-                recent.append(
-                    {
-                        "kind": turn.get("kind", "turn"),
-                        "content": str(turn.get("content", ""))[:200],
-                    }
-                )
-        payload = {
-            "utterance": text,
-            "recent_turns": recent,
-            "situation": situation or getattr(snapshot, "situation", None) or {},
-            "routes": [item.value for item in GateRoute],
-        }
-        user = json.dumps(payload, ensure_ascii=False)
-        max_chars = int(self._prompt_max_tokens * 1.5)
-        if len(user) > max_chars:
-            user = user[:max_chars]
-        return [
+    def _messages(
+        self,
+        text: str,
+        *,
+        snapshot=None,
+        situation: dict | None = None,
+        retry: bool = False,
+    ) -> list[dict] | None:
+        messages = [
             {
                 "role": "system",
                 "content": (
@@ -120,8 +108,40 @@ class LocalRouter:
                     "表示用户对 agent 的反馈倾向：抱怨/嫌吵为 negative，表扬/认可为 positive，其余 neutral。"
                 ),
             },
-            {"role": "user", "content": user},
+            {"role": "user", "content": ""},
         ]
+        if retry:
+            messages.append({"role": "user", "content": ROUTER_RETRY_PROMPT})
+        budget = RequestBudget(self._prompt_max_tokens, ROUTER_REPLY_TOKENS)
+        allowance = budget.remaining_chars(messages)
+        recent: list[dict] = []
+        payload = {
+            "utterance": "",
+            "recent_turns": recent,
+            "situation": {},
+            "routes": [item.value for item in GateRoute],
+        }
+        if content_size(compact_json(payload)) >= allowance:
+            return None
+        payload["utterance"] = fit_text(
+            text,
+            allowance,
+            measure=lambda value: content_size(compact_json({**payload, "utterance": value})),
+            keep_tail=True,
+        )
+        for turn in (getattr(snapshot, "recent_turns", ()) or ())[:3]:
+            recent.append({
+                "kind": turn.get("kind", "turn"),
+                "content": str(turn.get("content", ""))[:200],
+            })
+            if content_size(compact_json(payload)) > allowance:
+                recent.pop()
+                break
+        payload["situation"] = situation or getattr(snapshot, "situation", None) or {}
+        if content_size(compact_json(payload)) > allowance:
+            payload["situation"] = {}
+        messages[1]["content"] = compact_json(payload)
+        return messages
 
     def _parse_and_validate(self, raw: str) -> RouterDecision:
         data = _parse_json_object(raw)

@@ -1,4 +1,5 @@
 import base64
+import time
 
 import numpy as np
 import pytest
@@ -31,12 +32,16 @@ class FakeBus:
 
 def test_vlm_client_encodes_png_and_degrades_on_timeout():
     bus = FakeBus({"model/vlm_understand": BusTimeoutError("late")})
-    client = VlmClient(bus)
+    client = VlmClient(bus, timeout_ms=825)
 
+    started = time.monotonic()
     result = client.understand(b"png", cache_key="frame")
 
     assert result["degraded"] is True
-    assert bus.calls[0][1]["image_png_b64"] == base64.b64encode(b"png").decode()
+    _, payload, timeout_ms = bus.calls[0]
+    assert payload["image_png_b64"] == base64.b64encode(b"png").decode()
+    assert timeout_ms == 825
+    assert started + 0.825 <= payload["deadline_monotonic_s"] <= time.monotonic() + 0.825
 
 
 def test_stt_client_uses_pcm_s16le_and_dynamic_timeout():
@@ -49,6 +54,20 @@ def test_stt_client_uses_pcm_s16le_and_dynamic_timeout():
     assert payload["encoding"] == "pcm_s16le"
     assert np.frombuffer(base64.b64decode(payload["samples_b64"]), dtype="<i2").tolist() == [32767, -32767]
     assert timeout_ms == 6000
+    assert "partial" not in payload
+
+
+def test_stt_partial_sends_deadline_and_degrades_on_timeout():
+    bus = FakeBus({"model/stt_recognize": BusTimeoutError("late")})
+    start = time.monotonic()
+
+    assert SttClient(bus).recognize_partial(np.zeros(1600, dtype=np.float32)) == ""
+
+    service, payload, timeout_ms = bus.calls[0]
+    assert service == "model/stt_recognize"
+    assert payload["partial"] is True
+    assert timeout_ms == 1500
+    assert start + 1.5 <= payload["deadline_monotonic_s"] <= time.monotonic() + 1.5
 
 
 def test_local_chat_and_embedding_clients_mirror_interfaces():
@@ -60,6 +79,26 @@ def test_local_chat_and_embedding_clients_mirror_interfaces():
     )
     assert LocalChatModelClient(bus).generate([{"role": "user", "content": "x"}]) == "hi"
     assert EmbeddingClient(bus).embed(["x"]) == [[1.0, 2.0]]
+
+
+def test_local_chat_stream_yields_text_and_releases_job_on_close():
+    bus = FakeBus({
+        "model/local_generate_start": {"accepted": True},
+        "model/local_generate_next": [
+            {"ready": False, "done": False},
+            {"ready": True, "seq": 1, "text": "你好。"},
+            {"ready": True, "seq": 2, "text": "我在。"},
+        ],
+    })
+    stream = LocalChatModelClient(bus).generate_stream([{"role": "user", "content": "hello"}])
+    assert not bus.calls
+    assert next(stream) == "你好。"
+    assert next(stream) == "我在。"
+    stream.close()
+
+    job_id = bus.calls[0][1]["job_id"]
+    assert [call[1]["after_seq"] for call in bus.calls if call[0].endswith("_next")] == [0, 0, 1]
+    assert bus.calls[-1][:2] == ("model/local_generate_cancel", {"job_id": job_id})
 
 
 def test_tts_client_long_poll_and_cancel():

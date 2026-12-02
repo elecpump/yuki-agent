@@ -1,16 +1,21 @@
 import { useCallback, useEffect } from "react";
 import { getHistoryTurns } from "../../api/rest";
 import { connections } from "../../api/ws/channels";
-import type { AssistantChunkMessage, VoiceTurnMessage } from "../../api/ws/types";
+import type {
+  AsrPartialMessage, AssistantChunkMessage, ChatMode, VoiceTurnMessage,
+} from "../../api/ws/types";
 import { CHAT_HISTORY_LOAD_TIMEOUT_MS } from "../../config/runtime";
 import { useAppStore } from "../store";
+import { useDesktopAnalysis } from "./useDesktopAnalysis";
 
 export interface ChatActions {
-  sendMessage: (text: string) => boolean;
+  sendMessage: (text: string, mode?: ChatMode) => boolean | Promise<boolean>;
   cancel: () => void;
+  desktopAnalysis: Pick<ReturnType<typeof useDesktopAnalysis>, "busy" | "error" | "canResume" | "resume">;
 }
 
 export function useChat(): ChatActions {
+  const { submit, ...desktopAnalysis } = useDesktopAnalysis();
   useEffect(() => {
     let active = true;
     let historyStarted = false;
@@ -44,6 +49,8 @@ export function useChat(): ChatActions {
       state.markChannelMessage("chat");
       if (message.type === "assistant_chunk") {
         state.receiveAssistant(message as AssistantChunkMessage);
+      } else if (message.type === "asr_partial") {
+        state.receiveAsrPartial((message as AsrPartialMessage).data);
       } else if (message.type === "voice_turn") {
         const turn = (message as VoiceTurnMessage).data;
         if (turn.kind === "user") {
@@ -63,7 +70,10 @@ export function useChat(): ChatActions {
       const store = useAppStore.getState();
       store.setChannelState("chat", state);
       if (state === "open") loadHistory();
-      if (state === "reconnecting" || state === "closed") store.failPendingOnDisconnect();
+      if (state === "reconnecting" || state === "closed") {
+        store.failPendingOnDisconnect();
+        store.clearAsrPartial();
+      }
       if (state === "open" && store.ignoreGeneration !== null) store.finishLocalCancel();
       if (state === "open" && !store.pending && store.ignoreGeneration === null) {
         useAppStore.setState({ sendLocked: false });
@@ -75,6 +85,7 @@ export function useChat(): ChatActions {
       clearTimeout(historyTimer);
       controller.abort();
       useAppStore.getState().failPendingOnDisconnect();
+      useAppStore.getState().clearAsrPartial();
       useAppStore.getState().setChatHistoryLoading(false);
       removeMessage();
       removeState();
@@ -82,21 +93,23 @@ export function useChat(): ChatActions {
     };
   }, []);
 
-  const sendMessage = useCallback((rawText: string) => {
+  const sendMessage = useCallback((rawText: string, mode?: ChatMode) => {
     const text = rawText.trim();
     const state = useAppStore.getState();
-    if (!text || state.chatHistoryLoading || state.sendLocked
+    if (!text) return false;
+    if (mode === "desktop_analysis") return state.pending ? false : submit(text);
+    if (state.chatHistoryLoading || state.sendLocked
       || connections.state("chat") !== "open") return false;
     state.beginRequest(text);
-    const sent = connections.send("chat", { text, session_id: "desktop" });
+    const sent = connections.send("chat", { text, session_id: "desktop", stream: true });
     if (!sent) state.failPendingOnDisconnect();
     return sent;
-  }, []);
+  }, [submit]);
 
   const cancel = useCallback(() => {
     const cancelled = useAppStore.getState().cancelLocal();
     if (cancelled !== null) connections.restart("chat");
   }, []);
 
-  return { sendMessage, cancel };
+  return { sendMessage, cancel, desktopAnalysis };
 }
