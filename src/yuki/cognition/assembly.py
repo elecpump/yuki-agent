@@ -476,8 +476,20 @@ class CognitionAssembler:
     def _build_speech_buffer(self) -> SpeechBuffer:
         stt_cfg = self.config.stt
         vad_cfg = stt_cfg.vad
+        vad = FsmnVadBackend(
+            model=vad_cfg.model,
+            device=stt_cfg.device,
+            enabled=stt_cfg.enabled,
+            end_silence_ms=vad_cfg.end_silence_ms,
+        )
+        if stt_cfg.enabled and stt_cfg.warmup:
+            # Starting a voice session runs VAD on buffered audio before returning.
+            try:
+                vad.load()
+            except Exception:
+                logger.warning("vad startup warmup failed", exc_info=True)
         return SpeechBuffer(
-            vad=FsmnVadBackend(model=vad_cfg.model, device=stt_cfg.device, enabled=stt_cfg.enabled),
+            vad=vad,
             vad_interval_ms=vad_cfg.vad_interval_ms,
             end_silence_ms=vad_cfg.end_silence_ms,
             max_utterance_s=vad_cfg.max_utterance_s,

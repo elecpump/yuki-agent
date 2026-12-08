@@ -23,6 +23,7 @@ class FsmnVadBackend:
         device: str = "auto",
         sample_rate: int = 16000,
         enabled: bool = True,
+        end_silence_ms: int | None = None,
         retry_window_s: float = 60.0,
         clock: Callable[[], float] | None = None,
         model_registry: CallTracker | None = None,
@@ -33,6 +34,9 @@ class FsmnVadBackend:
         self._device = device
         self._resolved_device: str | None = None
         self._sample_rate = sample_rate
+        self._inference_options = (
+            {"max_end_silence_time": end_silence_ms} if end_silence_ms is not None else {}
+        )
         self._loaded = model_instance is not None
         self._gate = LoadGate(
             enabled=enabled,
@@ -121,7 +125,9 @@ class FsmnVadBackend:
             with self._model_call_tracker():
                 with self._infer_lock:
                     self._load()
-                    result = self._model.generate(input=np.asarray(samples, dtype=np.float32))
+                    result = self._model.generate(
+                        input=np.asarray(samples, dtype=np.float32), **self._inference_options
+                    )
                     value = result[0].get("value", []) if isinstance(result, list) and result else []
                     return self._normalize_segments(value, len(samples))
         except Exception:

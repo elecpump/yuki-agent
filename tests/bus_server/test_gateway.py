@@ -1,14 +1,18 @@
 import asyncio
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import closing
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
 TestClient = fastapi_testclient.TestClient
 
+from yuki import runtime_bus
 from yuki.bus import BUS_HEALTH_SERVICE, BusError, BusTimeoutError
 from yuki.bus_server.ws_channels import WsChannelSpec
 from yuki.bus_server.gateway import (
@@ -23,9 +27,12 @@ from yuki.cognition.assembly import (
     COGNITION_VOICE_START_SERVICE,
     COGNITION_VOICE_STATUS_SERVICE,
     COGNITION_VOICE_TOGGLE_SERVICE,
+    CognitionAssembler,
+    CognitionRuntime,
 )
 from yuki.config import Config
 from yuki.cognition.local_model_control import LocalModelControlError
+from yuki.cognition.pipeline import PerceptionPipeline
 from yuki.topics import Topics
 
 from tests.fakes import FakeBus
@@ -206,6 +213,49 @@ def test_gateway_forwards_voice_toggle_to_cognition():
 
     assert response.status_code == 200
     assert response.json() == {**listening, "hotkey": None}
+
+
+def test_first_voice_toggle_does_not_load_vad_inside_the_request(monkeypatch, tmp_path):
+    clock = 0.0
+
+    def load_vad(**kwargs):
+        nonlocal clock
+        clock += 3.0
+        return SimpleNamespace(generate=lambda **kwargs: [{"value": []}])
+
+    monkeypatch.setitem(sys.modules, "funasr", SimpleNamespace(AutoModel=load_vad))
+    monkeypatch.setattr(runtime_bus, "time", SimpleNamespace(monotonic=lambda: clock))
+    config = Config(
+        stt={"device": "cpu"},
+        agent_loop={"desktop_checkpoint_path": str(tmp_path / "desktop.db")},
+    )
+    bus = runtime_bus.LocalRuntimeBus()
+    pipeline = PerceptionPipeline(
+        vlm=None,
+        stt=None,
+        frame_client=None,
+        bus=bus,
+        speech_buffer=CognitionAssembler(config, bus)._build_speech_buffer(),
+        start_deep_timer=False,
+        start_asr_watchdog=False,
+    )
+    runtime = object.__new__(CognitionRuntime)
+    runtime.pipeline = pipeline
+    bus.respond(COGNITION_VOICE_TOGGLE_SERVICE, runtime.handle_voice_toggle)
+    _, client = _client(config, bus)
+
+    try:
+        frame = np.zeros(320, dtype=np.float32)
+        for _ in range(60):
+            pipeline.on_mic(Topics.MIC, {"samples": frame})
+        with client:
+            response = client.post("/api/voice/toggle")
+        assert response.status_code == 200, response.json()
+        assert response.json()["state"] == "listening"
+        assert clock == 3.0
+    finally:
+        pipeline.close()
+        bus.close()
 
 
 def test_gateway_rejects_voice_toggle_when_stt_is_disabled():

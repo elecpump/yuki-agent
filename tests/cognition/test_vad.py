@@ -38,7 +38,18 @@ def test_segments_loads_model_and_normalizes_values(monkeypatch):
         "trust_remote_code": True,
     }]
     assert generate_calls[0]["input"].dtype == np.float32
+    assert "max_end_silence_time" not in generate_calls[0]
     assert segments == [[0, 400], [900, 1000]]
+
+
+def test_segments_forwards_configured_end_silence():
+    class FakeModel:
+        def generate(self, *, input, max_end_silence_time):
+            assert max_end_silence_time == 500
+            return [{"value": [[0, 20]]}]
+
+    vad = FsmnVadBackend(model_instance=FakeModel(), end_silence_ms=500)
+    assert vad.segments(np.zeros(320, dtype=np.float32)) == [[0, 20]]
 
 
 def test_segments_returns_empty_on_failure(monkeypatch):
