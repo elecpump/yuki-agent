@@ -495,6 +495,7 @@ class CognitionAssembler:
             model=self.config.cloud.model,
             api_key=api_key,
             timeout_s=self.config.cloud.timeout_s,
+            disable_thinking=self.config.cloud.disable_thinking,
         )
 
     def _build_bridge(

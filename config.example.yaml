@@ -129,7 +129,8 @@ tts:
 cloud:
   enabled: false
   base_url: https://api.deepseek.com/v1
-  model: deepseek-v4-flash
+  model: deepseek-flash
+  disable_thinking: true  # DeepSeek: preserve the reply budget for text and tool calls
   api_key_env: YUKI_CLOUD_API_KEY
   timeout_s: 10.0
   max_turns: 3  # deprecated: agent_loop.max_steps takes precedence

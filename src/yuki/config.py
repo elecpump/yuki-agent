@@ -214,6 +214,7 @@ class CloudConfig(BaseModel):
     enabled: bool = False
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
+    disable_thinking: bool = False
     api_key_env: str = "YUKI_CLOUD_API_KEY"
     timeout_s: float = Field(10.0, ge=0.1)
     max_turns: int = Field(3, ge=1)

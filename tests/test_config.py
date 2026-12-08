@@ -516,7 +516,8 @@ def test_example_config_cloud_points_to_deepseek():
     config = Config.load(example)
     assert config.cloud.enabled is False
     assert config.cloud.base_url == "https://api.deepseek.com/v1"
-    assert config.cloud.model == "deepseek-v4-flash"
+    assert config.cloud.model == "deepseek-flash"
+    assert config.cloud.disable_thinking is True
     assert config.cloud.api_key_env == "YUKI_CLOUD_API_KEY"
 
 

@@ -59,11 +59,13 @@ class CloudClient:
         post: Callable[[str, dict, dict, float], dict] | None = None,
         *,
         stream_post: Callable[[str, dict, dict, float], Iterator[dict]] | None = None,
+        disable_thinking: bool = False,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._model = model
         self._api_key = api_key
         self._timeout = timeout_s
+        self._disable_thinking = disable_thinking
         self._post = post or _default_post
         self._stream_post = stream_post or _stream_post
 
@@ -121,6 +123,8 @@ class CloudClient:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         payload: dict = {"model": self._model, "messages": messages}
+        if self._disable_thinking:
+            payload["thinking"] = {"type": "disabled"}
         if tools:
             payload["tools"] = tools
         if temperature is not None:

@@ -21,7 +21,25 @@ def test_chat_posts_correct_request():
     assert captured["headers"]["Authorization"] == "Bearer k"
     assert captured["payload"]["model"] == "m1"
     assert captured["payload"]["tools"] == [{"type": "function"}]
+    assert "thinking" not in captured["payload"]
     assert captured["timeout"] == 5.0
+
+
+def test_chat_can_disable_thinking():
+    captured = {}
+
+    def fake_post(url, headers, payload, timeout):
+        captured.update(payload)
+        return {"choices": [{"message": {"content": "hi"}}]}
+
+    client = CloudClient(
+        "https://api.deepseek.com/v1", "deepseek-flash", post=fake_post, disable_thinking=True
+    )
+
+    result = client.chat([{"role": "user", "content": "hi"}], max_tokens=100)
+    assert result["choices"][0]["message"]["content"] == "hi"
+    assert captured["thinking"] == {"type": "disabled"}
+    assert captured["max_tokens"] == 100
 
 
 def test_chat_without_api_key_omits_auth():
