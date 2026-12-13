@@ -1,12 +1,12 @@
 import pytest
 
 from yuki.cognition.context.snapshot import ContextSnapshot
-from yuki.cognition.l2.client import CloudError
+from yuki.cognition.l2.chat import ChatReply, CloudError
 from yuki.cognition.l2.proactive import ProactiveAgent
 
 
 class FakeClient:
-    def __init__(self, content=None, error=None):
+    def __init__(self, content="", error=None):
         self.content = content
         self.error = error
         self.calls = []
@@ -15,7 +15,7 @@ class FakeClient:
         self.calls.append((messages, kwargs))
         if self.error:
             raise self.error
-        return {"choices": [{"message": {"content": self.content}}]}
+        return ChatReply(text=self.content)
 
 
 @pytest.mark.parametrize(
@@ -43,6 +43,8 @@ def test_invalid_output_is_parse_error(raw):
 def test_cloud_failure_and_prompt_contract():
     failing = ProactiveAgent(FakeClient(error=CloudError("offline")))
     assert failing.decide(ContextSnapshot(), {}).reason == "cloud_error"
+    blank = ProactiveAgent(FakeClient("  "))
+    assert blank.decide(ContextSnapshot(), {}).reason == "cloud_error"
 
     client = FakeClient('{"action":"silent","text":"","reason":"quiet"}')
     ProactiveAgent(client).decide(ContextSnapshot(situation={"topic": "文章"}), {})
@@ -58,8 +60,13 @@ def test_cloud_failure_and_prompt_contract():
 
 def test_custom_system_prompt_and_optional_soul():
     client = FakeClient('{"action":"silent","text":"","reason":"quiet"}')
-    ProactiveAgent(client, system_prompt="自定义决策角色").decide(ContextSnapshot())
-    assert "自定义决策角色" in client.calls[0][0][0]["content"]
+    decision = ProactiveAgent(
+        client, system_prompt="自定义决策角色", dialogue_style="陪伴口吻测试"
+    ).decide(ContextSnapshot())
+    system = client.calls[0][0][0]["content"]
+    assert "自定义决策角色" in system
+    assert system.index("陪伴口吻测试") < system.index("【主动开口准则】")
+    assert decision.action == "silent"
 
 
 def test_speak_text_is_truncated():

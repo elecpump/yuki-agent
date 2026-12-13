@@ -19,4 +19,8 @@ class FrameClient:
             return {}
 
     def get_latest(self) -> dict:
+        return self._request({"refresh": True})
+
+    def get_stored(self) -> dict:
+        """Use the frame that triggered a content-ready event without another capture."""
         return self._request({})

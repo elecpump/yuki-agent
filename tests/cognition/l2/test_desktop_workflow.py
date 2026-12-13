@@ -97,7 +97,10 @@ def test_desktop_chart_question_reads_vision_despite_high_confidence_text(can_an
             vision_calls.append((bypass_rate_limit, question))
             return {**capture, "summary": "The bar rises from 20 to 35.", "can_answer": can_answer}
 
-    register_perception_tools(registry, Screen())
+        def screen_elements(self):
+            pytest.fail("a chart question should use pixel semantics instead of detecting controls")
+
+    register_perception_tools(registry, Screen(), screen_elements_enabled=True)
     calls = []
     workflow.run_desktop_workflow(question, client=_model(calls), registry=registry, timeout_s=5)
 
@@ -109,6 +112,45 @@ def test_desktop_chart_question_reads_vision_despite_high_confidence_text(can_an
         "frame_id": 7,
         "frame_ts": 100.0,
     }
+
+
+@pytest.mark.parametrize("captured_hwnd", [5, 6])
+@pytest.mark.parametrize(("question", "text"), [
+    ("当前窗口的可交互区域是怎么布局的？", "Dashboard overview and account settings with reports."),
+    ("分析当前窗口", ""),
+])
+def test_desktop_uses_omniparser_for_layout_or_missing_text(captured_hwnd, question, text):
+    registry = FunctionRegistry()
+    vision_calls = []
+    capture = {"hwnd": 5, "frame_id": 7, "frame_ts": 100.0}
+
+    class Screen:
+        def current_text(self):
+            return {**capture, "text": text}
+
+        def screen_elements(self):
+            return {
+                **capture, "hwnd": captured_hwnd, "width": 800, "height": 600,
+                "elements": [{"bbox": [20, 30, 40, 60], "confidence": 0.9}],
+            }
+
+        def understand_screen_deep(self, *, bypass_rate_limit, question):
+            vision_calls.append(question)
+            return {**capture, "summary": "The header contains a navigation bar."}
+
+    register_perception_tools(registry, Screen(), screen_elements_enabled=True)
+    calls = []
+    workflow.run_desktop_workflow(question, client=_model(calls), registry=registry, timeout_s=5)
+
+    layout = _sources(calls)["控件位置"]
+    if captured_hwnd == 5:
+        assert vision_calls == []
+        assert layout["status"] == "内容有限"
+        assert layout["frame_id"] == 7
+        assert "(20, 30, 40, 60)" in layout["text"]
+    else:
+        assert vision_calls == [question]
+        assert layout == {"status": "不可用", "text": ""}
 
 
 @pytest.mark.parametrize("low_quality", [

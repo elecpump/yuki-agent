@@ -57,15 +57,16 @@ class Supervisor:
         self.bus_recovery_grace_s = bus_recovery_grace_s
         self._bus_recovered_at: float | None = None
         self._async_restarts = async_restarts
-        self._children: list[Child] = [
-            Child(
-                name=name,
-                cmd=cmd,
-                proc=self._spawn(cmd),
-                healthy_since=self._clock(),
-            )
-            for name, cmd in cmds
-        ]
+        self._children: list[Child] = []
+        try:
+            for name, cmd in cmds:
+                self._children.append(
+                    Child(name=name, cmd=cmd, proc=self._spawn(cmd), healthy_since=self._clock())
+                )
+        except OSError:
+            self.send_break_to_children()
+            self.terminate_children()
+            raise
 
     def _spawn(self, cmd: list[str]) -> "subprocess.Popen":
         kwargs = {}

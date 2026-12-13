@@ -1,13 +1,30 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HealthPanel } from "../src/components/console/health/HealthPanel";
 import { useAppStore } from "../src/state/store";
 
 describe("HealthPanel", () => {
   beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(Response.json({
+      available: true,
+      enabled: true,
+      target_enabled: true,
+      state: "enabled",
+      runtime_state: "ready",
+      loaded: true,
+      active_calls: 2,
+      operation: null,
+      last_error: "",
+    }))));
     useAppStore.setState({
       processes: {},
+      localModelStatus: null,
+      localModelError: null,
       gateway: { healthy: true, process: "gateway", started: true, ts: 1 },
+      restReachable: true,
+      chatWsState: "open",
+      statusWsState: "open",
+      statusLastMessageAt: null,
       hub: {
         healthy: true,
         process: "bus_server",
@@ -19,8 +36,14 @@ describe("HealthPanel", () => {
     });
   });
 
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
   it("renders hub components with hierarchical detail rows", () => {
     const { container } = render(<HealthPanel />);
+    fireEvent.click(screen.getByRole("button", { name: /运行详情/ }));
     fireEvent.click(screen.getByText("1 个 Hub 组件"));
 
     const text = container.textContent || "";
@@ -33,23 +56,33 @@ describe("HealthPanel", () => {
     expect(text).toContain("PID 42");
   });
 
-  it("places local model control after Gateway and Bus Hub but before processes", () => {
+  it("keeps diagnostics folded while surfacing basic controls and an issue indicator", async () => {
     useAppStore.setState({
       processes: {
         yuki: {
           process: "yuki",
           healthy: true,
-          fresh: true,
+          fresh: false,
           last_seen_age_s: 0,
           components: {},
         },
       },
     });
 
-    const { container } = render(<HealthPanel />);
-    const text = container.textContent || "";
+    render(<HealthPanel />);
 
-    expect(text.indexOf("Bus Hub")).toBeLessThan(text.indexOf("本地对话模型"));
-    expect(text.indexOf("本地对话模型")).toBeLessThan(text.indexOf("yuki"));
+    expect(screen.getByText("已连接")).toBeInTheDocument();
+    expect(await screen.findByText("已开启")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "本地对话模型" })).toBeInTheDocument();
+    expect(screen.getByText("有异常")).toBeInTheDocument();
+    expect(screen.queryByText("Gateway")).not.toBeInTheDocument();
+    expect(screen.queryByText("Bus Hub")).not.toBeInTheDocument();
+    expect(screen.queryByText("心跳过期")).not.toBeInTheDocument();
+    expect(screen.queryByText(/活跃调用/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("运行详情"));
+    expect(screen.getByText("Gateway")).toBeInTheDocument();
+    expect(screen.getByText("心跳过期")).toBeInTheDocument();
+    expect(screen.getByText(/活跃调用：2/)).toBeInTheDocument();
   });
 });

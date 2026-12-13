@@ -33,6 +33,7 @@ def test_segments_loads_model_and_normalizes_values(monkeypatch):
 
     assert calls == [{
         "model": "fsmn-local",
+        "ncpu": 1,
         "device": "cpu",
         "disable_update": True,
         "trust_remote_code": True,

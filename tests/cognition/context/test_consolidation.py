@@ -11,6 +11,7 @@ from yuki.cognition.context.consolidation import (
 )
 from yuki.cognition.context.sediment import Sedimenter, validate_candidates
 from yuki.cognition.context.store import ThreadTurnStore
+from yuki.cognition.l2.chat import ChatReply
 from yuki.memory.manager import MemoryManager
 from yuki.memory.provenance import AUTOMATIC_STRENGTHENER
 from yuki.memory.store import MemoryStore
@@ -123,7 +124,7 @@ def test_episode_cloud_request_filters_related_memories_before_sql_fallback_limi
                     "target_revision": 1,
                 }
                 content = json.dumps({"candidates": [candidate]})
-                return {"choices": [{"message": {"content": content}}]}
+                return ChatReply(text=content)
 
         candidates = Sedimenter(FakeCloud()).consolidate(job.turns, job.related)
         assert [candidate.target_id for candidate in candidates] == [public_id]

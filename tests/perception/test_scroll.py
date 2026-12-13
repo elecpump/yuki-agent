@@ -142,3 +142,22 @@ def test_stop_twice_does_not_raise(monkeypatch):
     hook.start()
     hook.stop()
     hook.stop()
+
+
+def test_wheel_notification_ignores_mouse_motion_and_button_clicks(monkeypatch):
+    import ctypes
+
+    flags = 0
+
+    def read_packet(handle, command, buffer, size, header_size):
+        assert command == scroll_mod.RID_INPUT
+        assert header_size == ctypes.sizeof(scroll_mod._Header)
+        packet = ctypes.cast(buffer, ctypes.POINTER(scroll_mod._Packet)).contents
+        packet.mouse.buttons = flags
+        return ctypes.sizeof(packet)
+
+    monkeypatch.setattr(scroll_mod._user32, "GetRawInputData", read_packet)
+    for flags in (0, 1, 2):
+        assert not scroll_mod._wheel_event(1)
+    for flags in (0x0400, 0x0800):
+        assert scroll_mod._wheel_event(1)

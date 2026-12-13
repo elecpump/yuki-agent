@@ -8,16 +8,47 @@ from yuki.logger import get_logger
 
 logger = get_logger("yuki.perception.scroll")
 
-# --- 低级钩子常量 ---
-WH_MOUSE_LL = 14
-WH_KEYBOARD_LL = 13
-WM_MOUSEWHEEL = 0x020A
+WM_INPUT = 0x00FF
+WM_TIMER = 0x0113
 WM_QUIT = 0x0012
-VK_PRIOR = 0x21  # PageUp
-VK_NEXT = 0x22   # PageDown
-HC_ACTION = 0
+VK_PRIOR = 0x21
+VK_NEXT = 0x22
+RID_INPUT = 0x10000003
+RIDEV_INPUTSINK = 0x100
+RIDEV_REMOVE = 1
+WHEEL_FLAGS = 0x0400 | 0x0800
 
-HOOKPROC = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+class _Device(ctypes.Structure):
+    _fields_ = [
+        ("page", wintypes.USHORT),
+        ("usage", wintypes.USHORT),
+        ("flags", wintypes.DWORD),
+        ("target", wintypes.HWND),
+    ]
+
+
+class _Header(ctypes.Structure):
+    _fields_ = [
+        ("kind", wintypes.DWORD),
+        ("size", wintypes.DWORD),
+        ("device", wintypes.HANDLE),
+        ("param", wintypes.WPARAM),
+    ]
+
+
+class _Mouse(ctypes.Structure):
+    # RAWMOUSE button union starts at offset 4, aligned to ULONG.
+    _fields_ = [
+        ("flags", wintypes.ULONG),
+        ("buttons", wintypes.ULONG),
+        ("unused", wintypes.ULONG * 4),
+    ]
+
+
+class _Packet(ctypes.Structure):
+    _fields_ = [("header", _Header), ("mouse", _Mouse)]
+
 
 class _UnavailableApi:
     def __init__(self, name: str) -> None:
@@ -40,56 +71,46 @@ try:
 except (AttributeError, OSError):
     _user32 = _UnavailableWin32()
     _kernel32 = _UnavailableWin32()
-_user32.SetWindowsHookExW.restype = wintypes.HHOOK
-_user32.SetWindowsHookExW.argtypes = [
-    ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD
+_user32.GetRawInputData.restype = wintypes.UINT
+_user32.GetRawInputData.argtypes = [
+    wintypes.HANDLE, wintypes.UINT, ctypes.POINTER(_Packet),
+    ctypes.POINTER(wintypes.UINT), wintypes.UINT,
 ]
-_user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-_user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
-_user32.GetMessageW.restype = ctypes.c_int
-_user32.GetMessageW.argtypes = [
-    ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+_user32.RegisterRawInputDevices.argtypes = [
+    ctypes.POINTER(_Device), wintypes.UINT, wintypes.UINT,
 ]
-_user32.PostThreadMessageW.restype = wintypes.BOOL
+_user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+_user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+_user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
 _user32.PostThreadMessageW.argtypes = [
     wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 ]
-_user32.CallNextHookEx.restype = ctypes.c_long
-_user32.CallNextHookEx.argtypes = [
-    wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
-]
+
+
+def _wheel_event(handle: int) -> bool:
+    packet = _Packet()
+    size = wintypes.UINT(ctypes.sizeof(packet))
+    count = _user32.GetRawInputData(
+        handle, RID_INPUT, ctypes.byref(packet), ctypes.byref(size), ctypes.sizeof(_Header)
+    )
+    return (
+        count == ctypes.sizeof(packet)
+        and packet.header.kind == 0
+        and bool(packet.mouse.buttons & WHEEL_FLAGS)
+    )
 
 
 class _ScrollHookState:
-    def __init__(self) -> None:
-        self.on_scroll: Callable[[], None] | None = None
-        self.mouse_hook = None
-        self.keyboard_hook = None
-        self.thread = None
-        self.thread_id = None
+    on_scroll: Callable[[], None] | None = None
+    thread: threading.Thread | None = None
+    thread_id: int | None = None
 
 
 _state = _ScrollHookState()
 
 
-def _callback(nCode: int, wParam: int, lParam: int) -> int:
-    if nCode == HC_ACTION and _state.on_scroll is not None:
-        if wParam == WM_MOUSEWHEEL:
-            _state.on_scroll()
-        elif wParam == VK_PRIOR or wParam == VK_NEXT:
-            # 键盘钩子收到的 wParam 是 vkCode
-            _state.on_scroll()
-    return _user32.CallNextHookEx(None, nCode, wParam, lParam)
-
-
-_callback_ref = HOOKPROC(_callback)
-
-
 class ScrollHook:
-    """ctypes 低级钩子：捕获 WM_MOUSEWHEEL 与 PageUp/Down，驱动滚动静止检测。
-
-    薄适配器：真实钩子需交互式桌面会话；单测不启动，仅验证构造。
-    """
+    """Observe wheel notifications asynchronously, never intercept desktop input."""
 
     def __init__(self, on_scroll: Callable[[], None], logger=None) -> None:
         self._on_scroll = on_scroll
@@ -100,23 +121,37 @@ class ScrollHook:
             return
         self._running = True
         _state.on_scroll = self._on_scroll
-        _state.thread = threading.Thread(target=self._run_hooks, daemon=True)
+        _state.thread = threading.Thread(target=self._run_hooks, name="yuki-scroll", daemon=True)
         _state.thread.start()
 
     def _run_hooks(self) -> None:
-        _state.thread_id = _kernel32.GetCurrentThreadId()
-        mouse_hook = _user32.SetWindowsHookExW(
-            WH_MOUSE_LL, _callback_ref, None, 0
-        )
-        keyboard_hook = _user32.SetWindowsHookExW(
-            WH_KEYBOARD_LL, _callback_ref, None, 0
-        )
-        _state.mouse_hook = mouse_hook
-        _state.keyboard_hook = keyboard_hook
-        msg = wintypes.MSG()
-        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            _user32.TranslateMessage(ctypes.byref(msg))
-            _user32.DispatchMessageW(ctypes.byref(msg))
+        import win32gui
+
+        # A message-only window receives copies of mouse events even when Yuki
+        # is in the background. Only wheel flags are inspected.
+        hwnd = win32gui.CreateWindowEx(0, "STATIC", "", 0, 0, 0, 0, 0, -3, 0, 0, None)
+        device = _Device(1, 2, RIDEV_INPUTSINK, hwnd)
+        registered = _user32.RegisterRawInputDevices(ctypes.byref(device), 1, ctypes.sizeof(device))
+        try:
+            if not registered:
+                logger.warning("mouse wheel notification registration failed")
+            _user32.SetTimer(hwnd, 1, 50, None)
+            _state.thread_id = _kernel32.GetCurrentThreadId()
+            msg = wintypes.MSG()
+            while self._running and _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_INPUT and _wheel_event(msg.lParam):
+                    self._on_scroll()
+                elif msg.message == WM_TIMER and any(
+                    _user32.GetAsyncKeyState(key) & 0x8000 for key in (VK_PRIOR, VK_NEXT)
+                ):
+                    self._on_scroll()
+                _user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            _user32.KillTimer(hwnd, 1)
+            if registered:
+                remove = _Device(1, 2, RIDEV_REMOVE, None)
+                _user32.RegisterRawInputDevices(ctypes.byref(remove), 1, ctypes.sizeof(remove))
+            win32gui.DestroyWindow(hwnd)
 
     def stop(self) -> None:
         if not self._running:
@@ -124,12 +159,6 @@ class ScrollHook:
         self._running = False
         thread = _state.thread
         thread_id = _state.thread_id
-        if _state.mouse_hook:
-            _user32.UnhookWindowsHookEx(_state.mouse_hook)
-            _state.mouse_hook = None
-        if _state.keyboard_hook:
-            _user32.UnhookWindowsHookEx(_state.keyboard_hook)
-            _state.keyboard_hook = None
         if thread_id is not None:
             _user32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
         if thread is not None and thread.is_alive():

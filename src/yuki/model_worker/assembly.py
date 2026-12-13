@@ -8,10 +8,11 @@ from yuki.cognition.gpu_monitor import GpuMemoryMonitor
 from yuki.cognition.stt import SpeechRecognizer
 from yuki.cognition.vlm import VisualUnderstander
 from yuki.config import Config, ModelPolicyConfig
+from yuki.interaction.cosyvoice import CosyVoice3Model
 from yuki.interaction.tts import IndexTTSModel
-from yuki.memory.embedding import default_embedding_registry
 from yuki.model_cache import ModelCacheManager
 from yuki.model_worker.controller import ManagedModelSpec
+from yuki.model_worker.embedding_process import EmbeddingProcess
 from yuki.model_worker.manager import ModelManager
 from yuki.model_worker.operations import ModelOperationStore
 from yuki.model_worker.scheduler import ModelInferenceScheduler
@@ -45,12 +46,15 @@ class ModelWorkerRuntime:
     operations: ModelOperationStore
     tts_jobs: TtsJobStore | None
     local_chat_jobs: LocalChatJobStore
+    speech_scheduler: ModelInferenceScheduler | None = None
 
     def close(self) -> None:
         self.local_chat_jobs.close()
         if self.tts_jobs is not None:
             self.tts_jobs.close()
         self.operations.close()
+        if self.speech_scheduler is not None:
+            self.speech_scheduler.close()
         self.scheduler.close()
         self.manager.shutdown()
 
@@ -115,7 +119,8 @@ def assemble_model_worker(
         enabled=config.local_brain.enabled,
     )
 
-    tts = IndexTTSModel(config.tts)
+    tts_class = CosyVoice3Model if config.tts.backend == "cosyvoice3" else IndexTTSModel
+    tts = tts_class(config.tts)
     _register_model(
         manager,
         "tts",
@@ -125,13 +130,7 @@ def assemble_model_worker(
     )
 
     if config.memory.vector_enabled:
-        provider = default_embedding_registry.build(
-            config.memory.embedding_provider,
-            dimension=config.memory.embedding_dimension,
-            model=config.memory.embedding_model,
-            cache_dir=config.memory.embedding_cache_dir,
-            device=config.memory.embedding_device,
-        )
+        provider = EmbeddingProcess(config.memory)
         _register_model(
             manager,
             "embedding",
@@ -159,10 +158,17 @@ def assemble_model_worker(
             for name, policy in config.models.policies.items()
         },
     )
+    # A local token stream holds its scheduler slot until generation completes.
+    # Reserve one serial speech worker so the first sentence can play concurrently.
+    speech_scheduler = (
+        ModelInferenceScheduler(concurrency=1, interactive_queue_size=2)
+        if config.tts.enabled and config.local_brain.enabled else None
+    )
     tts_jobs = register_inference_services(
         bus,
         manager,
         scheduler,
+        speech_scheduler=speech_scheduler,
         oom_retry=config.models.oom_retry,
     )
     local_chat_jobs = register_local_chat_stream_services(
@@ -178,7 +184,9 @@ def assemble_model_worker(
                 model=name,
                 reason="startup_warmup",
             )
-    return ModelWorkerRuntime(manager, scheduler, operations, tts_jobs, local_chat_jobs)
+    return ModelWorkerRuntime(
+        manager, scheduler, operations, tts_jobs, local_chat_jobs, speech_scheduler
+    )
 
 
 def _register_model(
@@ -193,7 +201,9 @@ def _register_model(
     load = getattr(model, "load", None)
     unload = getattr(model, "unload", None)
     health = getattr(model, "health", None)
-    estimate = policy.estimated_vram_mb or _CATALOG_VRAM_MB[name]
+    # FP16 CosyVoice 3 uses ~3.1 GiB after synthesis. Leave room for streaming.
+    default_mb = getattr(model, "estimated_vram_mb", _CATALOG_VRAM_MB[name])
+    estimate = policy.estimated_vram_mb or default_mb
     manager.register(
         ManagedModelSpec(
             name=name,

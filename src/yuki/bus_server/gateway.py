@@ -23,6 +23,7 @@ from yuki.bus_server.ws_channels import (
 )
 from yuki.cognition.assembly import (
     COGNITION_HISTORY_TURNS_SERVICE,
+    COGNITION_VOICEPRINT_SERVICE,
     COGNITION_VOICE_CANCEL_SERVICE,
     COGNITION_VOICE_START_SERVICE,
     COGNITION_VOICE_STATUS_SERVICE,
@@ -43,6 +44,12 @@ class ChatRequest(BaseModel):
 
 class DesktopTaskRequest(BaseModel):
     text: str
+
+
+class VoiceprintRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["status", "enroll", "test", "cancel", "save", "delete", "level"]
+    level: Literal["relaxed", "standard", "strict"] | None = None
 
 
 class VoiceHotkeyRequest(BaseModel):
@@ -842,6 +849,16 @@ def create_gateway_app(
     @app.get("/api/perception/status")
     def perception_status() -> dict:
         return runtime.perception_status()
+
+    @app.post("/api/voice/voiceprint")
+    def voiceprint(request: VoiceprintRequest) -> dict:
+        try:
+            result = runtime.request(COGNITION_VOICEPRINT_SERVICE, request.model_dump())
+        except BusError as exc:
+            raise VoiceControlError("voice_unavailable", "声纹服务不可用") from exc
+        if "error" in result:
+            raise HTTPException(status_code=409, detail=result["error"])
+        return result
 
     @app.get("/api/voice")
     def voice_status() -> dict:

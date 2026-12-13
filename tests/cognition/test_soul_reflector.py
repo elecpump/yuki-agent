@@ -3,7 +3,8 @@ import pytest
 
 from yuki.cognition.brain.soul import SoulStore
 from yuki.cognition.brain.soul_reflector import SoulReflector
-from yuki.cognition.l2.client import CloudClient, CloudError
+from yuki.cognition.l2.chat import ChatReply, CloudError
+from yuki.cognition.l2.client import CloudClient
 from yuki.memory.manager import MemoryManager
 from yuki.memory.store import MemoryStore
 
@@ -17,7 +18,7 @@ class FakeClient:
 
     def chat(self, messages, tools=None, timeout_s=None):
         self.calls.append({"messages": messages, "tools": tools, "timeout_s": timeout_s})
-        return {"choices": [{"message": {"content": self.content}}]}
+        return ChatReply(text=self.content)
 
 
 def test_reflector_uses_only_automatic_stable_preferences_and_commits_candidate(tmp_path):
@@ -46,8 +47,14 @@ def test_reflector_uses_only_automatic_stable_preferences_and_commits_candidate(
 
     assert reflector.reflect() is True
 
-    assert store.load()["personality_traits"]["warmth"] == pytest.approx(0.9)
+    assert store.load()["personality_traits"]["warmth"] == pytest.approx(0.58)
+    assert not reflector.reflect()
+    assert len(client.calls) == 1
     assert refreshed == [True]
+    store.restore(0)
+    assert store.load()["personality_traits"]["warmth"] == 0.5
+    assert not reflector.reflect()
+    assert len(client.calls) == 1
     call = client.calls[0]
     assert call["tools"] is None
     assert call["timeout_s"] == 3.0
@@ -73,6 +80,8 @@ def test_reflector_uses_only_automatic_stable_preferences_and_commits_candidate(
 )
 def test_reflector_skips_invalid_or_empty_candidate(tmp_path, content):
     memory = MemoryManager(MemoryStore(tmp_path / "memory.db"))
+    mid = memory.write("preference", "说话简短", sensitivity=0)
+    mark_automatically_strengthened(tmp_path / "memory.db", mid)
     store = SoulStore(tmp_path / "soul.json", "yuki")
     store.ensure()
     reflector = SoulReflector(
@@ -92,6 +101,8 @@ def test_reflector_skips_cloud_failure(tmp_path):
             raise CloudError("down")
 
     memory = MemoryManager(MemoryStore(tmp_path / "memory.db"))
+    mid = memory.write("preference", "说话简短", sensitivity=0)
+    mark_automatically_strengthened(tmp_path / "memory.db", mid)
     store = SoulStore(tmp_path / "soul.json", "yuki")
     reflector = SoulReflector(
         FailingClient(),
@@ -108,6 +119,8 @@ def test_reflector_skips_cloud_timeout(tmp_path):
         raise TimeoutError("timed out")
 
     memory = MemoryManager(MemoryStore(tmp_path / "memory.db"))
+    mid = memory.write("preference", "说话简短", sensitivity=0)
+    mark_automatically_strengthened(tmp_path / "memory.db", mid)
     store = SoulStore(tmp_path / "soul.json", "yuki")
     client = CloudClient(
         "http://cloud.invalid",
@@ -129,13 +142,15 @@ def test_reflector_skips_cloud_timeout(tmp_path):
 
 def test_reflector_rejects_candidate_generated_from_stale_revision(tmp_path):
     memory = MemoryManager(MemoryStore(tmp_path / "memory.db"))
+    mid = memory.write("preference", "说话简短", sensitivity=0)
+    mark_automatically_strengthened(tmp_path / "memory.db", mid)
     store = SoulStore(tmp_path / "soul.json", "yuki")
     store.ensure()
 
     class RacingClient:
         def chat(self, messages, tools=None, timeout_s=None):
             store.update(description="实时更新", source="realtime")
-            return {"choices": [{"message": {"content": '{"description":"旧反思"}'}}]}
+            return ChatReply(text='{"traits":{"humor":0.8}}')
 
     reflector = SoulReflector(
         RacingClient(),
@@ -150,13 +165,34 @@ def test_reflector_rejects_candidate_generated_from_stale_revision(tmp_path):
 
 def test_reflector_honors_cancellation_before_commit(tmp_path):
     memory = MemoryManager(MemoryStore(tmp_path / "memory.db"))
+    mid = memory.write("preference", "说话简短", sensitivity=0)
+    mark_automatically_strengthened(tmp_path / "memory.db", mid)
     store = SoulStore(tmp_path / "soul.json", "yuki")
     reflector = SoulReflector(
-        FakeClient('{"description":"不应提交"}'),
+        FakeClient('{"traits":{"humor":0.8}}'),
         store,
         memory,
     )
 
     assert reflector.reflect(cancelled=lambda: True) is False
     assert store.load_or_default()["revision"] == 0
+    memory.close()
+
+
+def test_reflector_cannot_rewrite_values_or_use_revoked_evidence(tmp_path):
+    memory = MemoryManager(MemoryStore(tmp_path / "memory.db"))
+    mid = memory.write("preference", "喜欢简短的回复", sensitivity=0)
+    mark_automatically_strengthened(tmp_path / "memory.db", mid)
+    store = SoulStore(tmp_path / "soul.json", "yuki")
+    store.ensure()
+    original = store.load()
+    assert not SoulReflector(FakeClient('{"description":"新设定"}'), store, memory).reflect()
+
+    class RevokingClient:
+        def chat(self, messages, tools=None, timeout_s=None):
+            memory.delete(mid)
+            return ChatReply(text='{"traits":{"warmth":0.9}}')
+
+    assert not SoulReflector(RevokingClient(), store, memory).reflect()
+    assert store.load() == original
     memory.close()

@@ -8,11 +8,12 @@ import { MessageBubble } from "./MessageBubble";
 import { ThinkingIndicator } from "./ThinkingIndicator";
 
 interface ChatPanelProps {
+  onPet?: () => void;
   chat: ChatActions;
   voice: VoiceControl;
 }
 
-export function ChatPanel({ chat, voice }: ChatPanelProps) {
+export function ChatPanel({ chat, voice, onPet }: ChatPanelProps) {
   const { sendMessage, cancel, desktopAnalysis } = chat;
   const messages = useAppStore((state) => state.messages);
   const assistantText = useAppStore((state) => state.assistantPreview?.text);
@@ -23,6 +24,7 @@ export function ChatPanel({ chat, voice }: ChatPanelProps) {
   const chatWsState = useAppStore((state) => state.chatWsState);
   const requestMayBeQueued = useAppStore((state) => state.requestMayBeQueued);
   const error = useAppStore((state) => state.chatError);
+  const consoleOpen = useAppStore((state) => state.consoleOpen);
   const toggleConsole = useAppStore((state) => state.toggleConsole);
   const listRef = useRef<HTMLDivElement>(null);
   let disabledReason: string | undefined;
@@ -47,7 +49,13 @@ export function ChatPanel({ chat, voice }: ChatPanelProps) {
             <div className="brand-subtitle">桌面陪伴助手</div>
           </div>
         </div>
-        <Button type="text" onClick={toggleConsole} aria-label="切换控制台">
+        {onPet && <Button style={{ marginLeft: "auto" }} onClick={onPet}>桌宠</Button>}
+        <Button
+          type="text"
+          onClick={toggleConsole}
+          aria-expanded={consoleOpen}
+          aria-controls="runtime-panel"
+        >
           状态
         </Button>
       </header>

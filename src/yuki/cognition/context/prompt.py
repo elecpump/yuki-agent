@@ -61,13 +61,14 @@ def dialogue_text(
     bits = (situation.get("topic"), situation.get("summary"), *(situation.get("key_points") or []))
     situation_text = " ".join(str(bit) for bit in bits if bit)[:situation_chars]
     current_situation = take(f"当前情境：{situation_text}" if situation_text else "", clip=True)
+    hint = take(snapshot.companion_hint)
     remembered = [take(memory) for memory in memories]
     more_recent = [take(_turn_line(turn)) for turn in recent[verbatim_turns:]]
     summaries = [take(f"（摘要）{summary}") for summary in snapshot.summaries]
     fallback = [take(_turn_line(turn, prefix="（历史原文）")) for turn in snapshot.fallback_turns]
     return "\n".join(filter(None, (
-        current_situation, *summaries, *fallback, *recalled, *excerpts, *more_recent, *remembered,
-        question,
+        current_situation, *summaries, *fallback, *recalled, hint, *remembered,
+        *reversed(more_recent), *reversed(excerpts), question,
     )))
 
 

@@ -209,6 +209,7 @@ class SoulStore:
         description: str | None = None,
         source: SoulUpdateSource,
         expected_revision: int | None = None,
+        evidence_ids: tuple[int, ...] = (),
     ) -> dict:
         """Atomically validate and commit a Soul mutation.
 
@@ -257,6 +258,10 @@ class SoulStore:
                 return {"changed": False, "revision": revision, "changed_fields": []}
 
             self._versions.ensure_baseline(current)
+            if evidence_ids:
+                updated["consumed_preferences"] = sorted(
+                    set(current.get("consumed_preferences", [])) | set(evidence_ids)
+                )
             updated["revision"] = revision + 1
             updated["updated_at"] = _now_iso()
             snapshot_path, snapshot_saved_at = self._versions.stage(updated)
@@ -272,6 +277,8 @@ class SoulStore:
                 source=source,
                 revision=updated["revision"],
                 previous_revision=revision,
+                evidence_ids=list(evidence_ids),
+                reason="stable_preference" if evidence_ids else source,
                 changed_fields=changed_fields,
             )
             result = {
@@ -291,6 +298,9 @@ class SoulStore:
             if normalized is None:
                 raise SoulRestoreError(f"invalid soul snapshot: {revision}")
             self._versions.ensure_baseline(current)
+            # Restoring character traits must not replay already consumed evidence.
+            if current.get("consumed_preferences"):
+                normalized["consumed_preferences"] = current["consumed_preferences"]
             normalized["revision"] = current_revision + 1
             normalized["updated_at"] = _now_iso()
             snapshot_path, snapshot_saved_at = self._versions.stage(normalized)
@@ -382,6 +392,10 @@ class SoulStore:
             else default
             for name, default in DEFAULT_TRAITS.items()
         }
+        if isinstance(data.get("consumed_preferences"), list):
+            normalized["consumed_preferences"] = [
+                i for i in data["consumed_preferences"] if type(i) is int
+            ]
         normalized["personality_description"] = description
         revision = data.get("revision", 0)
         normalized["revision"] = (

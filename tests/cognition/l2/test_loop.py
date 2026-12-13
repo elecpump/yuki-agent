@@ -4,6 +4,7 @@ import pytest
 from pydantic import BaseModel
 
 from yuki.cognition.context.budget import RequestBudget
+from yuki.cognition.l2.chat import ChatReply, ToolCall
 from yuki.cognition.l2.client import CloudClient, CloudError
 from yuki.cognition.l2.loop import (
     CLOUD_REPLY_MAX_TOKENS,
@@ -26,7 +27,7 @@ def loop_type(request):
 
 
 class TurnClient:
-    def __init__(self, responses: list[dict]) -> None:
+    def __init__(self, responses: list[ChatReply]) -> None:
         self._responses = list(responses)
         self.calls: list[tuple[list[dict], list[dict] | None, float | None]] = []
         self.output_limits: list[int | None] = []
@@ -38,29 +39,18 @@ class TurnClient:
         timeout_s: float | None = None,
         *,
         max_tokens: int | None = None,
-    ) -> dict:
+    ) -> ChatReply:
         self.calls.append((messages, tools, timeout_s))
         self.output_limits.append(max_tokens)
         return self._responses.pop(0)
 
 
-def _message(content: str, tool_calls: list[dict] | None = None) -> dict:
-    message: dict = {"content": content}
-    if tool_calls is not None:
-        message["tool_calls"] = tool_calls
-    return {"choices": [{"message": message}]}
-
-
-def _tool_call(arguments: str = "{}") -> dict:
-    return {
-        "id": "call-1",
-        "type": "function",
-        "function": {"name": "echo", "arguments": arguments},
-    }
+def _tool_call(arguments: str = "{}", *, call_id: str = "call-1") -> ToolCall:
+    return ToolCall(id=call_id, name="echo", arguments=arguments)
 
 
 def test_run_returns_single_final_reply(loop_type) -> None:
-    client = TurnClient([_message("你好呀")])
+    client = TurnClient([ChatReply("你好呀")])
     loop = loop_type(client, FunctionRegistry(), system_prompt="你是测试助手")
 
     result = loop.run("你好")
@@ -148,12 +138,37 @@ def test_truncated_stream_does_not_commit_partial_text(loop_type) -> None:
     assert received == ["Only partial"]
 
 
+def test_interrupt_stops_reading_at_stream_chunk_without_content(loop_type) -> None:
+    interrupted = False
+    closed = False
+    received = []
+
+    def stream_post(_url, _headers, _payload, _timeout):
+        nonlocal interrupted, closed
+        try:
+            yield {"choices": [{"index": 0, "delta": {"content": "Only partial"}}]}
+            interrupted = True
+            yield {"choices": []}
+            pytest.fail("stream read beyond the interruption")
+        finally:
+            closed = True
+
+    client = CloudClient("https://api.example.com/v1", "test", stream_post=stream_post)
+    loop = loop_type(client, system_prompt="test")
+
+    result = loop.run("question", interrupt_check=lambda: interrupted, on_delta=received.append)
+
+    assert result == {"text": "", "steps": 0, "interrupted": True, "failed": False}
+    assert received == ["Only partial"]
+    assert closed
+
+
 def test_run_executes_tool_and_returns_later_final_reply(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
-        _message("", [_tool_call()]),
-        _message("最终回答"),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply("最终回答"),
     ])
     loop = loop_type(client, registry, system_prompt="测试")
 
@@ -173,12 +188,8 @@ def test_loop_dispatches_wire_named_tool_call_to_dotted_tool(loop_type) -> None:
     registry.tool("memory.write", description="写入记忆", params=None)(
         lambda _: calls.append("called") or {"ok": True}
     )
-    tool_call = {
-        "id": "call-1",
-        "type": "function",
-        "function": {"name": "memory_write", "arguments": "{}"},
-    }
-    client = TurnClient([_message("", [tool_call]), _message("写好了")])
+    tool_call = ToolCall(id="call-1", name="memory_write")
+    client = TurnClient([ChatReply(tool_calls=(tool_call,)), ChatReply("写好了")])
     loop = loop_type(client, registry, system_prompt="测试")
 
     result = loop.run("记住我喜欢蓝色")
@@ -198,8 +209,8 @@ def test_crisis_blocks_hallucinated_tool_call_without_dispatch(loop_type) -> Non
         lambda _: dispatched.append("echo") or "ok"
     )
     client = TurnClient([
-        _message("让我查一下", [_tool_call()]),
-        _message("请立即联系身边可信任的人。"),
+        ChatReply("让我查一下", (_tool_call(),)),
+        ChatReply("请立即联系身边可信任的人。"),
     ])
     loop = loop_type(client, registry, system_prompt="普通提示")
 
@@ -224,8 +235,8 @@ def test_invalid_tool_arguments_return_error_without_dispatch(loop_type) -> None
         lambda _: dispatched.append("echo") or "ok"
     )
     client = TurnClient([
-        _message("", [_tool_call("{invalid")]),
-        _message("参数有误，无法执行。"),
+        ChatReply(tool_calls=(_tool_call("{invalid"),)),
+        ChatReply("参数有误，无法执行。"),
     ])
     loop = loop_type(client, registry, system_prompt="测试")
 
@@ -241,9 +252,9 @@ def test_tool_loop_emits_only_one_transition(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
-        _message("第一次查询", [_tool_call()]),
-        _message("第二次查询", [_tool_call()]),
-        _message("完成"),
+        ChatReply("第一次查询", (_tool_call(),)),
+        ChatReply("第二次查询", (_tool_call(),)),
+        ChatReply("完成"),
     ])
     loop = loop_type(client, registry, system_prompt="测试")
 
@@ -265,7 +276,7 @@ def test_interrupt_during_model_call_discards_final_reply(loop_type) -> None:
             interrupted = True
             return response
 
-    client = InterruptingClient([_message("过期回复")])
+    client = InterruptingClient([ChatReply("过期回复")])
     loop = loop_type(client, FunctionRegistry(), system_prompt="测试")
 
     result = loop.run("你好", interrupt_check=lambda: interrupted)
@@ -280,7 +291,7 @@ def test_interrupt_during_model_call_discards_final_reply(loop_type) -> None:
 
 def test_interrupt_at_final_return_boundary_discards_stale_reply(loop_type) -> None:
     checks = iter([False, False, True])
-    client = TurnClient([_message("过期回复")])
+    client = TurnClient([ChatReply("过期回复")])
     loop = loop_type(client, FunctionRegistry(), system_prompt="测试")
 
     result = loop.run("你好", interrupt_check=lambda: next(checks))
@@ -297,8 +308,8 @@ def test_tool_result_is_truncated_before_next_model_call(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "长" * 5000)
     client = TurnClient([
-        _message("", [_tool_call()]),
-        _message("完成"),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply("完成"),
     ])
     loop = loop_type(
         client,
@@ -316,7 +327,7 @@ def test_tool_result_is_truncated_before_next_model_call(loop_type) -> None:
 
 def test_reply_returned_after_deadline_is_discarded(loop_type) -> None:
     ticks = iter([0.0, 0.0, 0.0, 2.0])
-    client = TurnClient([_message("过期回复")])
+    client = TurnClient([ChatReply("过期回复")])
     loop = loop_type(
         client,
         FunctionRegistry(),
@@ -332,6 +343,7 @@ def test_reply_returned_after_deadline_is_discarded(loop_type) -> None:
         "steps": 0,
         "interrupted": False,
         "failed": True,
+        "failure_reason": "timeout",
     }
     assert client.calls[0][2] == 1.0
 
@@ -340,9 +352,9 @@ def test_compaction_folds_only_older_completed_tool_pairs(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
-        _message("", [_tool_call()]),
-        _message("", [_tool_call()]),
-        _message("完成"),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply("完成"),
     ])
     loop = loop_type(
         client,
@@ -371,8 +383,8 @@ def test_request_eviction_keeps_question_and_complete_newest_tool_group(loop_typ
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "结果" * 6000)
     responses = [
-        _message("", [{**_tool_call(), "id": str(step)}]) for step in range(7)
-    ] + [_message("完成")]
+        ChatReply(tool_calls=(_tool_call(call_id=str(step)),)) for step in range(7)
+    ] + [ChatReply("完成")]
     client = TurnClient(responses)
     loop = loop_type(client, registry, system_prompt="合成的系统指令" * 80, max_steps=8)
 
@@ -403,9 +415,9 @@ def test_compaction_is_skipped_when_deadline_cannot_cover_summary_timeout(loop_t
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
-        _message("", [_tool_call()]),
-        _message("", [_tool_call()]),
-        _message("完成"),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply("完成"),
     ])
     summaries: list[list[str]] = []
     loop = loop_type(
@@ -435,9 +447,9 @@ def test_compaction_time_is_deducted_from_next_model_timeout(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
-        _message("", [_tool_call()]),
-        _message("", [_tool_call()]),
-        _message("完成"),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply("完成"),
     ])
 
     def summarize(_):
@@ -464,8 +476,8 @@ def test_interrupt_after_compaction_prevents_next_model_call(loop_type) -> None:
     registry = FunctionRegistry()
     registry.tool("echo", description="回显", params=None)(lambda _: "ok")
     client = TurnClient([
-        _message("", [_tool_call()]),
-        _message("", [_tool_call()]),
+        ChatReply(tool_calls=(_tool_call(),)),
+        ChatReply(tool_calls=(_tool_call(),)),
     ])
 
     def summarize(_):
@@ -490,7 +502,19 @@ def test_interrupt_after_compaction_prevents_next_model_call(loop_type) -> None:
 
 
 def test_make_summarize_rejects_empty_summary() -> None:
-    client = TurnClient([_message("   ")])
+    client = TurnClient([ChatReply("   ")])
 
     with pytest.raises(CloudError, match="empty summary"):
         make_summarize(client)(["需要压缩的内容"])
+
+
+def test_context_timeout_is_distinguished_from_cloud_timeout(loop_type):
+    ticks = iter([0.0, 2.0])
+    client = TurnClient([])
+    loop = loop_type(
+        client, FunctionRegistry(), system_prompt="测试", max_duration_s=1.0,
+        clock=lambda: next(ticks),
+    )
+    result = loop.run("你好")
+    assert result["failure_reason"] == "context_timeout"
+    assert not client.calls

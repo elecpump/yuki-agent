@@ -29,3 +29,13 @@ def test_get_latest_degrades_on_timeout():
     bus.respond("frame", handler)
     client = FrameClient(bus)
     assert client.get_latest() == {}
+
+
+def test_refresh_only_for_direct_requests():
+    bus = FakeBus()
+    requests = []
+    bus.respond("frame", lambda payload: requests.append(payload) or {})
+    client = FrameClient(bus)
+    client.get_stored()
+    client.get_latest()
+    assert requests == [{}, {"refresh": True}]

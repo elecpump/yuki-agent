@@ -105,6 +105,9 @@ class MemoryManager:
     def list(self, *, memory_type: str | None = None, min_sensitivity: int = 0) -> list[dict]:
         return self._store.list(memory_type=memory_type, min_sensitivity=min_sensitivity)
 
+    def recent_scenarios(self, since: float) -> list[dict]:
+        return self._store.recent_scenarios(since)
+
     def admin_list(
         self,
         *,

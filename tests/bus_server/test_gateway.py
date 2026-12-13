@@ -1000,3 +1000,16 @@ def test_chat_task_store_expires_terminal_tasks_and_enforces_capacity():
     assert store.get(second) is None
     assert store.get(third) is not None
     assert store.get(fourth) is not None
+
+
+def test_voiceprint_controls_accept_only_fixed_actions():
+    from yuki.cognition.assembly import COGNITION_VOICEPRINT_SERVICE
+
+    bus = FakeBus()
+    bus.respond(COGNITION_VOICEPRINT_SERVICE, lambda payload: {"mode": payload["action"]})
+    _, client = _client(bus=bus)
+    with client:
+        url = "/api/voice/voiceprint"
+        assert client.post(url, json={"action": "enroll"}).json() == {"mode": "enroll"}
+        assert client.post(url, json={"action": "upload"}).status_code == 422
+        assert client.post(url, json={"action": "save", "path": "other"}).status_code == 422

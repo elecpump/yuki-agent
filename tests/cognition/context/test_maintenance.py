@@ -8,6 +8,7 @@ from yuki.cognition.context.sediment import Sedimenter
 from yuki.cognition.context.snapshot import ContextProjector
 from yuki.cognition.context.store import ThreadTurnStore
 from yuki.cognition.context.working import WorkingContext
+from yuki.cognition.l2.chat import ChatReply
 from yuki.cognition.l2.view import CloudViewBuilder
 from yuki.memory.store import MemoryStore
 
@@ -21,7 +22,7 @@ class FakeCloudClient:
     def chat(self, messages, **kwargs):
         self.calls.append((messages, kwargs))
         self.called.set()
-        return {"choices": [{"message": {"content": self.content}}]}
+        return ChatReply(text=self.content)
 
 
 class FlakyCloudClient(FakeCloudClient):
@@ -29,7 +30,7 @@ class FlakyCloudClient(FakeCloudClient):
         self.calls.append((messages, kwargs))
         if len(self.calls) == 1:
             raise RuntimeError("temporary outage")
-        return {"choices": [{"message": {"content": self.content}}]}
+        return ChatReply(text=self.content)
 
 
 class BlockingCloudClient(FakeCloudClient):
@@ -41,7 +42,7 @@ class BlockingCloudClient(FakeCloudClient):
         self.calls.append((messages, kwargs))
         self.called.set()
         assert self.release.wait(1.0)
-        return {"choices": [{"message": {"content": self.content}}]}
+        return ChatReply(text=self.content)
 
 
 class CloseTrackingConsolidationStore:

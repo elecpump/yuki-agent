@@ -400,3 +400,35 @@ def test_closed_tts_job_store_rejects_new_jobs():
             jobs.start({"job_id": "late", "text": "pcm"})
     finally:
         scheduler.close()
+
+
+def test_speech_can_start_while_local_token_generation_owns_shared_slot():
+    import threading
+
+    bus = FakeBus()
+    manager = ModelManager(vram_safety_margin_mb=0)
+    _register(manager, "tts", FakeTts(), 80)
+    scheduler = ModelInferenceScheduler(concurrency=1)
+    speech = ModelInferenceScheduler(concurrency=1)
+    jobs = register_inference_services(bus, manager, scheduler, speech_scheduler=speech)
+    started = threading.Event()
+    release = threading.Event()
+
+    def block():
+        started.set()
+        release.wait(4)
+
+    try:
+        busy = scheduler.submit(block)
+        assert started.wait(1)
+        bus.services["model/tts_synthesize"]({"job_id": "first", "text": "pcm"})
+        first = bus.services["model/tts_next"](
+            {"job_id": "first", "after_seq": 0, "wait_ms": 1000}
+        )
+        assert base64.b64decode(first["pcm_b64"]) == b"pcm"
+        assert not busy.done()
+    finally:
+        release.set()
+        jobs.close()
+        speech.close()
+        scheduler.close()

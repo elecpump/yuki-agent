@@ -11,7 +11,7 @@ from yuki.cognition.context.store import (
     SegmentSummaryJob,
     ThreadTurnStore,
 )
-from yuki.cognition.l2.client import CloudClient
+from yuki.cognition.l2.chat import ChatClient
 from yuki.logger import get_logger
 from yuki.memory.embedding import EmbeddingOutboxWorker
 
@@ -31,7 +31,7 @@ class SegmentSummarizer:
 
     def __init__(
         self,
-        client: CloudClient,
+        client: ChatClient,
         *,
         model: str,
         timeout_s: float,
@@ -44,7 +44,7 @@ class SegmentSummarizer:
 
     def summarize(self, job: SegmentSummaryJob) -> SegmentSummary:
         lines = [f"[Turn {turn['id']} | {turn['role']}] {turn['content']}" for turn in job.turns]
-        response = self._client.chat(
+        reply = self._client.chat(
             [
                 {
                     "role": "system",
@@ -66,7 +66,7 @@ class SegmentSummarizer:
             temperature=0.0,
             max_tokens=300,
         )
-        text = (response["choices"][0]["message"].get("content") or "").strip()
+        text = reply.text.strip()
         if text.startswith("```"):
             _, _, body = text.partition("\n")
             text = body.strip().removesuffix("```").strip()

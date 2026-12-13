@@ -1,5 +1,7 @@
+import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import ClassVar
 
@@ -34,6 +36,7 @@ class _SpeechJob:
     emotion: object
     kind: str = "final"
     reply_id: str | None = None
+    parts: deque[str | None] | None = None
     cancelled: threading.Event = field(default_factory=threading.Event, compare=False)
     done: threading.Event = field(default_factory=threading.Event, compare=False)
 
@@ -111,14 +114,31 @@ class TtsController:
         reply_id: str | None = None,
     ) -> None:
         text = str(text).strip()
-        if not text:
+        if not text and kind != "stream_end":
             return
-        kind = "transition" if kind == "transition" else "final"
+        streaming = kind in {"segment", "stream_end"}
+        if streaming and not reply_id:
+            return
         stop_active = False
         grace_job: _SpeechJob | None = None
         with self._condition:
             if self._stopping:
                 return
+            if streaming:
+                for job in (self._pending, self._processing_job):
+                    if (
+                        job is not None and job.parts is not None
+                        and job.reply_id == reply_id and not job.cancelled.is_set()
+                    ):
+                        if text:
+                            job.parts.append(text)
+                        if kind == "stream_end":
+                            job.parts.append(None)
+                        self._condition.notify_all()
+                        return
+                if kind == "stream_end":
+                    return
+            kind = "transition" if kind == "transition" else "final"
             if kind == "transition":
                 if self._has_final_locked():
                     return
@@ -149,8 +169,9 @@ class TtsController:
                 emotion,
                 kind=kind,
                 reply_id=reply_id,
+                parts=deque() if streaming else None,
             )
-            self._condition.notify()
+            self._condition.notify_all()
 
         if stop_active:
             self._cancel_model()
@@ -185,7 +206,7 @@ class TtsController:
             pending = self._pending
             if (
                 pending is not None
-                and pending.kind == "transition"
+                and (pending.kind == "transition" or pending.parts is not None)
                 and pending.reply_id == reply_id
             ):
                 pending.cancelled.set()
@@ -193,13 +214,13 @@ class TtsController:
             processing = self._processing_job
             if (
                 processing is not None
-                and processing.kind == "transition"
+                and (processing.kind == "transition" or processing.parts is not None)
                 and processing.reply_id == reply_id
                 and not processing.cancelled.is_set()
             ):
                 processing.cancelled.set()
                 stop_active = self._active_job is processing
-            self._condition.notify()
+            self._condition.notify_all()
         if stop_active:
             self._cancel_model()
             self._player.stop()
@@ -215,6 +236,7 @@ class TtsController:
             if self._processing_job is not None:
                 self._processing_job.cancelled.set()
                 should_cancel = True
+            self._condition.notify_all()
         if should_cancel:
             self._cancel_model()
         self._player.stop()
@@ -290,6 +312,70 @@ class TtsController:
             if callable(close):
                 close()
 
+    def _sentences(self, job: _SpeechJob):
+        assert job.parts is not None
+        yield job.text
+        while True:
+            with self._condition:
+                ready = self._condition.wait_for(
+                    lambda: job.parts or not self._is_current(job), timeout=30
+                )
+                if not ready or not self._is_current(job):
+                    return
+                part = job.parts.popleft()
+            if part is None:
+                return
+            yield part
+
+    def _stream_audio(self, job: _SpeechJob, emotion_vector):
+        # Keep synthesis ahead of blocking sound-card writes, with bounded PCM buffering.
+        audio = queue.Queue(maxsize=8)
+        closed = threading.Event()
+
+        def put(item) -> bool:
+            while not closed.is_set() and self._is_current(job):
+                try:
+                    audio.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    pass
+            return False
+
+        def produce() -> None:
+            try:
+                for sentence in self._sentences(job):
+                    if closed.is_set() or not self._is_current(job):
+                        return
+                    for pcm in self._model.synthesize_stream(sentence, emotion_vector=emotion_vector):
+                        if not put(pcm):
+                            return
+            except Exception as exc:
+                put(exc)
+            finally:
+                put(None)
+
+        producer = threading.Thread(target=produce, daemon=True, name="yuki-tts-prefetch")
+        producer.start()
+        try:
+            while self._is_current(job):
+                try:
+                    chunk = audio.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if chunk is None:
+                    break
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
+        finally:
+            closed.set()
+            if producer.is_alive():
+                job.cancelled.set()
+                with self._condition:
+                    self._condition.notify_all()
+                self._cancel_model()
+                producer.join(timeout=1)
+
     def _process(self, job: _SpeechJob) -> None:
         if not self._is_current(job):
             return
@@ -304,7 +390,10 @@ class TtsController:
 
         try:
             emotion_vector = self._emotion_mapper.map(job.emotion)
-            chunks = iter(self._model.synthesize_stream(job.text, emotion_vector=emotion_vector))
+            chunks = (
+                self._stream_audio(job, emotion_vector) if job.parts is not None
+                else iter(self._model.synthesize_stream(job.text, emotion_vector=emotion_vector))
+            )
             if not self._is_current(job):
                 close = getattr(chunks, "close", None)
                 if callable(close):

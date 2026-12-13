@@ -20,6 +20,7 @@ def register_perception_tools(
     screen: ScreenQueryPort,
     *,
     foreground_probe: ForegroundProbe | None = None,
+    screen_elements_enabled: bool = False,
 ) -> None:
     probe = foreground_probe or ForegroundProbe()
 
@@ -65,6 +66,20 @@ def register_perception_tools(
         )
         def _text_extract(params=None):
             return screen.current_text()
+
+    if screen_elements_enabled and "screen.elements" not in registry.names():
+
+        @registry.tool(
+            "screen.elements",
+            description=(
+                "Detect likely interactive regions on the current screen with OmniParser. "
+                "Returns screenshot-relative boxes and confidence scores."
+            ),
+            params=None,
+            cost="heavy",
+        )
+        def _screen_elements(params=None):
+            return screen.screen_elements()
 
     if "vision.understand" not in registry.names():
 

@@ -93,9 +93,9 @@ class InteractionAgent(ProcessAgent):
                 self._tts.cancel(reply_id)
                 return
             self._speak(
-                payload["text"],
+                payload.get("stream_tail", payload["text"]),
                 emotion=payload.get("emotion", "neutral"),
-                kind=kind,
+                kind="stream_end" if "stream_tail" in payload else kind,
                 reply_id=reply_id,
             )
 

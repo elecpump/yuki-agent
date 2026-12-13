@@ -81,3 +81,24 @@ export function resumeDesktopAnalysis(taskId: string, signal?: AbortSignal): Pro
     { method: "POST", signal },
   );
 }
+
+export type VoiceprintLevel = "relaxed" | "standard" | "strict";
+export type VoiceprintAction = "status" | "enroll" | "test" | "save" | "cancel" | "level" | "delete";
+export interface VoiceprintStatus {
+  enrolled: boolean;
+  broken: boolean;
+  mode: "idle" | "enroll" | "test";
+  count: number;
+  required: number;
+  level: VoiceprintLevel;
+  score: number | null;
+  threshold: number;
+  message: string;
+}
+
+export function voiceprint(action: VoiceprintAction, level?: VoiceprintLevel) {
+  return requestJson<VoiceprintStatus>("/api/voice/voiceprint", {
+    method: "POST",
+    body: JSON.stringify({ action, level }),
+  });
+}

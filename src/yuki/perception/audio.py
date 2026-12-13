@@ -49,6 +49,7 @@ class AudioCapture:
 
         return sd.InputStream(
             samplerate=self._splitter.sample_rate,
+            blocksize=self._splitter.frame_len // self._splitter.channels,
             channels=self._splitter.channels,
             dtype="float32",
             callback=callback,

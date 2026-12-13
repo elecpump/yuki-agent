@@ -2,13 +2,23 @@
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
+from yuki.cognition.brain.persona import add_dialogue_style
 from yuki.cognition.context.budget import RequestBudget, compact_json, fit_text
 from yuki.cognition.context.snapshot import ContextSnapshot
-from yuki.cognition.l2.client import CloudClient, CloudError
+from yuki.cognition.l2.chat import (
+    ChatClient,
+    ChatCompleted,
+    ChatReply,
+    ChatStreamEvent,
+    CloudError,
+    TextDelta,
+    ToolCall,
+    ToolCallsStarted,
+)
 from yuki.cognition.l2.view import CloudViewBuilder
 from yuki.functions.registry import FunctionRegistry
 from yuki.memory.manager import MemoryManager
@@ -44,6 +54,7 @@ class _LoopResult(TypedDict):
     steps: int
     interrupted: bool
     failed: bool
+    failure_reason: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -60,16 +71,19 @@ class _LoopTurn:
     messages: list[dict]
     tools: list[dict] | None
     step: int = 0
-    tool_request: dict | None = None
+    tool_request: ChatReply | None = None
     transition_sent: bool = False
     result: _LoopResult | None = None
 
 
-def _failed(steps: int) -> _LoopResult:
-    return {"text": "", "steps": steps, "interrupted": False, "failed": True}
+def _failed(steps: int, reason: str = "timeout") -> _LoopResult:
+    return {
+        "text": "", "steps": steps, "interrupted": False, "failed": True,
+        "failure_reason": reason,
+    }
 
 
-def make_summarize(client: CloudClient) -> Callable[[list[str]], str]:
+def make_summarize(client: ChatClient) -> Callable[[list[str]], str]:
     def summarize(texts: list[str]) -> str:
         messages = [
             {"role": "system", "content": SUMMARIZE_PROMPT},
@@ -84,7 +98,7 @@ def make_summarize(client: CloudClient) -> Callable[[list[str]], str]:
             timeout_s=SUMMARIZE_TIMEOUT_S,
             max_tokens=_SUMMARY_REPLY_MAX_TOKENS,
         )
-        summary = (response["choices"][0]["message"].get("content") or "").strip()
+        summary = response.text.strip()
         if not summary:
             raise CloudError("empty summary")
         return summary
@@ -97,10 +111,11 @@ class AgentLoop:
 
     def __init__(
         self,
-        client: CloudClient,
+        client: ChatClient,
         registry: FunctionRegistry | None = None,
         *,
         system_prompt: str,
+        dialogue_style: str = "",
         view_builder: CloudViewBuilder | None = None,
         summarize: Callable[[list[str]], str] | None = None,
         max_steps: int = 3,
@@ -114,6 +129,7 @@ class AgentLoop:
         self._client = client
         self._registry = registry
         self._system = system_prompt
+        self._dialogue_style = dialogue_style
         self._summarize = summarize or make_summarize(client)
         self._view_builder = view_builder or CloudViewBuilder()
         self._max_steps = max_steps
@@ -177,6 +193,13 @@ class AgentLoop:
         available = _REQUEST_BUDGET.remaining_chars(messages, tools)
         if available <= len("用户说："):
             raise CloudError("cloud request budget cannot fit system, tools and current question")
+        if not crisis:
+            available = add_dialogue_style(
+                messages,
+                self._dialogue_style,
+                available=available,
+                current_turn=f"用户说：{utterance}",
+            )
         if isinstance(self._view_builder, CloudViewBuilder):
             messages[1]["content"] = self._view_builder.format(
                 enriched, utterance, max_content_chars=available
@@ -189,7 +212,7 @@ class AgentLoop:
             started,
             messages,
             tools,
-            result=_failed(self._max_steps) if self._max_steps <= 0 else None,
+            result=_failed(self._max_steps, "max_steps") if self._max_steps <= 0 else None,
         )
 
     def _remaining(self, turn: _LoopTurn) -> float:
@@ -214,7 +237,8 @@ class AgentLoop:
             return replace(turn, result=result)
         remaining = self._remaining(turn)
         if remaining <= 0:
-            return replace(turn, result=_failed(steps))
+            reason = "context_timeout" if steps == 0 else "timeout"
+            return replace(turn, result=_failed(steps, reason))
         messages = turn.messages.copy()
         compaction_attempted = self._maybe_compact(messages, tools=turn.tools, budget_s=remaining)
         remaining = self._remaining(turn)
@@ -229,21 +253,20 @@ class AgentLoop:
         chat_stream = getattr(self._client, "chat_stream", None)
         streaming = context.on_delta is not None and callable(chat_stream)
         if streaming:
-            message, stopped = self._read_stream(
+            reply, stopped = self._read_stream(
                 chat_stream(messages, **chat_options), turn, context
             )
             if stopped is not None:
                 return replace(turn, result=stopped)
         else:
-            response = self._client.chat(messages, **chat_options)
-            message = response["choices"][0]["message"]
+            reply = self._client.chat(messages, **chat_options)
         if result := self._stopped(turn, context, steps):
             return replace(turn, result=result)
-        if message is None:
+        if reply is None:
             raise CloudError("assistant stream ended without a completion")
-        if message.get("tool_calls"):
-            return replace(turn, messages=messages, tool_request=message, step=steps + 1)
-        content = (message.get("content") or "").strip()
+        if reply.tool_calls:
+            return replace(turn, messages=messages, tool_request=reply, step=steps + 1)
+        content = reply.text.strip()
         if not content:
             raise CloudError("empty assistant reply")
         if result := self._stopped(turn, context, steps):
@@ -255,75 +278,58 @@ class AgentLoop:
         })
 
     def _read_stream(
-        self, chunks, turn: _LoopTurn, context: _LoopContext
-    ) -> tuple[dict | None, _LoopResult | None]:
-        content: list[str] = []
-        tools: dict[int, dict] = {}
+        self, events: Iterator[ChatStreamEvent], turn: _LoopTurn, context: _LoopContext
+    ) -> tuple[ChatReply | None, _LoopResult | None]:
         draft_started = False
+        tool_round = False
         assert context.on_delta is not None
         try:
-            for chunk in chunks:
+            for event in events:
                 if stopped := self._stopped(turn, context, turn.step):
                     return None, stopped
-                if not isinstance(chunk, dict) or chunk.get("error"):
-                    raise CloudError("cloud provider returned an invalid stream chunk")
-                choice = next(
-                    (item for item in chunk.get("choices") or [] if item.get("index", 0) == 0),
-                    None,
-                )
-                if choice is None:
-                    continue
-                delta = choice.get("delta") or {}
-                for fragment in delta.get("tool_calls") or []:
-                    if not tools and draft_started:
+                if isinstance(event, ChatCompleted):
+                    return event.reply, None
+                if isinstance(event, ToolCallsStarted):
+                    if draft_started:
                         context.on_delta("")  # Clear provisional prose before dispatching tools.
-                    _add_tool_fragment(tools, fragment)
-                text = delta.get("content")
-                if isinstance(text, str) and text:
-                    content.append(text)
-                    if not tools:
-                        visible = text if draft_started else text.lstrip()
-                        if visible:
-                            context.on_delta(visible)
-                            draft_started = True
-                finish_reason = choice.get("finish_reason")
-                if finish_reason:
-                    if finish_reason == "tool_calls" and not tools:
-                        raise CloudError("assistant stream ended without its tool calls")
-                    if any(
-                        not tool["id"] or not tool["function"]["name"] for tool in tools.values()
-                    ):
-                        raise CloudError("assistant stream ended with incomplete tool calls")
-                    return {
-                        "content": "".join(content),
-                        "tool_calls": [tools[index] for index in sorted(tools)],
-                    }, None
+                    tool_round = True
+                elif isinstance(event, TextDelta) and not tool_round:
+                    visible = event.text if draft_started else event.text.lstrip()
+                    if visible:
+                        context.on_delta(visible)
+                        draft_started = True
         finally:
-            close = getattr(chunks, "close", None)
+            close = getattr(events, "close", None)
             if callable(close):
                 close()
         return None, None
 
     def _tool_step(self, turn: _LoopTurn, context: _LoopContext) -> _LoopTurn:
-        message = turn.tool_request
-        assert message is not None
+        reply = turn.tool_request
+        assert reply is not None
         steps = turn.step - 1
         transition_sent = turn.transition_sent
         if not context.crisis and context.on_transition is not None and not transition_sent:
             if stopped := self._interrupted(context, steps):
                 return replace(turn, result=stopped)
-            transition = (message.get("content") or "").strip()
+            transition = reply.text.strip()
             context.on_transition(transition or self._transition_fallback)
             transition_sent = True
             if stopped := self._interrupted(context, steps):
                 return replace(turn, result=stopped)
-        tool_calls = message["tool_calls"]
         messages = [*turn.messages, {
             "role": "assistant",
-            "content": message.get("content") or "",
-            "tool_calls": tool_calls,
+            "content": reply.text,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                }
+                for call in reply.tool_calls
+            ],
         }]
-        for call in tool_calls:
+        for call in reply.tool_calls:
             if context.crisis:
                 serialized = json.dumps({
                     "ok": False,
@@ -341,7 +347,7 @@ class AgentLoop:
                 serialized = _encode_tool_result(tool_result, max_chars=self._tool_result_max_chars)
             messages.append({
                 "role": "tool",
-                "tool_call_id": call.get("id", ""),
+                "tool_call_id": call.id,
                 "content": serialized,
             })
         return replace(
@@ -349,16 +355,12 @@ class AgentLoop:
             messages=messages,
             tool_request=None,
             transition_sent=transition_sent,
-            result=_failed(turn.step) if turn.step >= self._max_steps else None,
+            result=_failed(turn.step, "max_steps") if turn.step >= self._max_steps else None,
         )
 
-    def _dispatch_tool(self, call: dict) -> dict:
-        function = call.get("function") or {}
-        raw_arguments = function.get("arguments", "{}")
+    def _dispatch_tool(self, call: ToolCall) -> dict:
         try:
-            arguments = (
-                json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
-            )
+            arguments = json.loads(call.arguments)
             if not isinstance(arguments, dict):
                 raise TypeError("tool arguments must be a JSON object")
         except (TypeError, ValueError) as exc:
@@ -368,7 +370,7 @@ class AgentLoop:
             }
         if self._registry is None:
             return {"ok": False, "error": {"message": "no registry"}}
-        return self._registry.dispatch({"name": function.get("name", ""), "arguments": arguments})
+        return self._registry.dispatch({"name": call.name, "arguments": arguments})
 
     def _fit_tool_history(self, messages: list[dict], tools: list[dict] | None) -> None:
         if _REQUEST_BUDGET.fits(messages, tools):
@@ -421,19 +423,6 @@ class AgentLoop:
             *messages[last_completed_pair:],
         ]
         return True
-
-
-def _add_tool_fragment(tools: dict[int, dict], fragment: dict) -> None:
-    index = fragment.get("index")
-    if type(index) is not int or index < 0:
-        raise CloudError("streaming tool call has an invalid index")
-    tool = tools.setdefault(index, {
-        "id": "", "type": "function", "function": {"name": "", "arguments": ""},
-    })
-    tool["id"] += fragment.get("id") or ""
-    function = fragment.get("function") or {}
-    tool["function"]["name"] += function.get("name") or ""
-    tool["function"]["arguments"] += function.get("arguments") or ""
 
 
 def _tool_group_starts(messages: list[dict]) -> list[int]:

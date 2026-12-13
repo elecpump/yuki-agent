@@ -1,3 +1,4 @@
+from collections import deque
 from collections.abc import Callable
 
 import numpy as np
@@ -22,10 +23,19 @@ class SpeechBuffer:
         max_utterance_s: float = 10.0,
         silent_frames: int | None = None,
         partial_interval_ms: int = 1000,
+        gate_silence: bool = False,
     ) -> None:
         self._sample_rate = int(sample_rate)
         self._frame_ms = int(frame_ms)
         self._vad = vad
+        self._gate = None
+        if gate_silence:
+            import webrtcvad
+
+            self._gate = webrtcvad.Vad(2)
+        self._lead: deque[np.ndarray] = deque(maxlen=max(1, 300 // frame_ms))
+        self._votes: deque[bool] = deque(maxlen=5)
+        self._quiet_samples = 0
         self._vad_interval_samples = max(
             1,
             int(self._sample_rate * max(1, int(vad_interval_ms)) / 1000),
@@ -53,6 +63,19 @@ class SpeechBuffer:
         frame = np.asarray(samples, dtype=np.float32)
         if len(frame) == 0:
             return
+        if self._gate is not None:
+            pcm = np.clip(frame * 32768, -32768, 32767).astype("<i2")
+            voiced = self._gate.is_speech(pcm.tobytes(), self._sample_rate)
+            if not self._audio:
+                self._lead.append(frame)
+                self._votes.append(voiced)
+                if sum(self._votes) < 3:
+                    return
+                # Replay the onset once, including this frame.
+                frame = np.concatenate(self._lead)
+                self._lead.clear()
+                self._votes.clear()
+            self._quiet_samples = 0 if voiced else self._quiet_samples + len(frame)
         self._audio.append(frame)
         self._audio_samples += len(frame)
         samples_since_vad = self._audio_samples - self._last_vad_samples
@@ -64,6 +87,9 @@ class SpeechBuffer:
         self._run_vad()
         if self._audio_samples >= self._max_samples:
             self._flush()
+        elif self._quiet_samples >= self._sample_rate and not self.has_speech():
+            # A short noise burst failed FSMN confirmation. Return to cheap screening.
+            self.reset()
 
     def _run_vad(self) -> None:
         audio = self._joined_audio()
@@ -138,6 +164,9 @@ class SpeechBuffer:
         self.reset()
 
     def reset(self) -> None:
+        self._lead.clear()
+        self._votes.clear()
+        self._quiet_samples = 0
         self._audio = []
         self._speech = []
         self._segments = []

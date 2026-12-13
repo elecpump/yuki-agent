@@ -9,6 +9,7 @@ from collections.abc import Callable
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
+from yuki.cognition.brain.companion import Companion
 from yuki.cognition.brain.classifier import Emotion
 from yuki.cognition.brain.cooldown import CooldownCalculator
 from yuki.cognition.brain.decision_contract import (
@@ -52,6 +53,7 @@ class ProactiveController:
         context: WorkingContext | None = None,
         projector: ContextProjector | None = None,
         soul_store: SoulStore | None = None,
+        companion: Companion | None = None,
         enabled: bool = True,
         tick_s: float = 30.0,
         activity_suppress_s: float = 30.0,
@@ -72,6 +74,7 @@ class ProactiveController:
         self._dedup_min_interval_s = max(0.0, float(dedup_min_interval_s))
         self._silent_hold_s = max(0.0, float(silent_hold_s))
         self._clock = clock
+        self._companion = companion
         self._lock = threading.Lock()
         self._probe_lock = threading.Lock()
         self._pending_input_ts = 0.0
@@ -196,6 +199,11 @@ class ProactiveController:
             snapshot = self._projector.build(self._context)
         soul = self._soul_store.load_or_default() if self._soul_store is not None else {}
         try:
+            if self._companion:
+                snapshot = self._companion.project(snapshot, proactive=True)
+                if snapshot is None:
+                    self._finish("silent", fingerprint, trigger, situation, "quiet")
+                    return
             decision = self._agent.decide(snapshot, soul)
         except Exception:
             logger.warning("proactive decision failed", exc_info=True)
@@ -216,6 +224,9 @@ class ProactiveController:
         if interrupted or not active:
             self._cooldown.defer_without_signal(self._clock())
             self._trace(trigger, "silent", "interrupted", situation)
+            return
+        if self._companion and not self._companion.commit(snapshot):
+            self._finish("silent", fingerprint, trigger, situation, "expired")
             return
         reply_ts = self._clock()
         reply_id = uuid.uuid4().hex

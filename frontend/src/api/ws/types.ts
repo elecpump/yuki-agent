@@ -54,6 +54,8 @@ export interface VoiceTurnMessage {
   type: "voice_turn";
   data: {
     kind: "user" | "reply";
+    gesture?: "nod";
+    emotion?: string;
     turn_id: number;
     reply_to_turn_id: number | null;
     text: string;

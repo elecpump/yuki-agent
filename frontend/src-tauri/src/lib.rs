@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Console::{
 const GATEWAY_ADDRESS: &str = "127.0.0.1:8765";
 const VOICE_HOTKEY: &str = "Ctrl+Shift+Space";
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-const CTRL_BREAK_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const CTRL_BREAK_GRACE_PERIOD: Duration = Duration::from_secs(15);
 const FORCE_KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,19 +169,38 @@ fn env_flag(name: &str) -> Option<bool> {
         })
 }
 
-fn python_invocation() -> Result<(OsString, Vec<OsString>), String> {
+fn python_invocation(directory: &Path) -> Result<(OsString, Vec<OsString>), String> {
     if let Some(path) = env::var_os("YUKI_PYTHON") {
         if !Path::new(&path).is_absolute() {
             return Err("YUKI_PYTHON must be an absolute path".into());
         }
         return Ok((path, Vec::new()));
     }
+    let venv = directory.join(".venv/Scripts/python.exe");
+    if venv.is_file() {
+        return Ok((venv.into_os_string(), Vec::new()));
+    }
     Ok((OsString::from("py"), vec![OsString::from("-3")]))
 }
 
+// Limit automatic discovery to this build's own release directory. Never
+// search the shell's working directory for a Python interpreter.
+fn local_release_root(exe: &Path) -> Option<PathBuf> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if exe.parent()? != manifest.join("target/release") {
+        return None;
+    }
+    Some(manifest.parent()?.parent()?.to_path_buf())
+}
+
 fn workdir() -> Result<PathBuf, String> {
-    let value = env::var_os("YUKI_WORKDIR").ok_or("YUKI_WORKDIR is required")?;
-    let path = PathBuf::from(value);
+    let path = match env::var_os("YUKI_WORKDIR") {
+        Some(value) => PathBuf::from(value),
+        None => env::current_exe()
+            .ok()
+            .and_then(|exe| local_release_root(&exe))
+            .ok_or("YUKI_WORKDIR is required outside the project release directory")?,
+    };
     if !path.is_absolute() || !path.is_dir() {
         return Err("YUKI_WORKDIR must be an existing absolute directory".into());
     }
@@ -199,7 +218,7 @@ fn command_with_base(program: &OsString, base_args: &[OsString]) -> Command {
 
 fn start_backend() -> Result<Child, String> {
     let directory = workdir()?;
-    let (program, base_args) = python_invocation()?;
+    let (program, base_args) = python_invocation(&directory)?;
 
     let mut preflight = command_with_base(&program, &base_args);
     let status = preflight
@@ -219,6 +238,7 @@ fn start_backend() -> Result<Child, String> {
         .current_dir(directory)
         .args(["-m", "yuki.supervisor"])
         .env("YUKI_GATEWAY_ENABLED", "true")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null());
     #[cfg(windows)]
     supervisor.creation_flags(CREATE_NEW_PROCESS_GROUP);
@@ -340,6 +360,15 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn local_release_can_find_project_without_launcher() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let exe = manifest.join("target/release/yuki-desktop.exe");
+        let root = manifest.parent().unwrap().parent().unwrap();
+        assert_eq!(local_release_root(&exe), Some(root.to_path_buf()));
+        assert_eq!(local_release_root(&root.join("yuki-desktop.exe")), None);
+    }
+
+    #[test]
     fn builds_gateway_json_post_request() {
         let request = build_gateway_post_request("/api/voice/hotkey", r#"{"registered":true}"#);
 
@@ -400,11 +429,17 @@ mod tests {
     }
 }
 
+#[tauri::command]
+fn start_in_pet_mode() -> bool {
+    env::args_os().any(|arg| arg == "--pet")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(BackendState::default())
+        .invoke_handler(tauri::generate_handler![start_in_pet_mode])
         .setup(|app| {
             configure_backend(app.state::<BackendState>().inner());
             configure_global_hotkey(app);

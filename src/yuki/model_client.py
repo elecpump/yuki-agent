@@ -336,10 +336,20 @@ class EmbeddingClient(_ModelClient):
         self.dimension = dimension
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        return self._embed(texts, self._timeout_ms)
+
+    def embed_query(self, text: str) -> list[float]:
+        # Optional retrieval shares the interactive turn deadline with cloud generation.
+        return self._embed([text], min(self._timeout_ms, 1500))[0]
+
+    def _embed(self, texts: list[str], timeout_ms: int) -> list[list[float]]:
         result = self._bus.request(
             "model/embed",
-            {"texts": list(texts)},
-            timeout_ms=self._timeout_ms,
+            {
+                "texts": list(texts),
+                "deadline_monotonic_s": time.monotonic() + timeout_ms / 1000,
+            },
+            timeout_ms=timeout_ms,
         )
         return [list(map(float, row)) for row in result.get("vectors", [])]
 

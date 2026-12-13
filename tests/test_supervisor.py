@@ -89,6 +89,24 @@ class FakeProcWithState:
         return 0
 
 
+def test_supervisor_stops_started_children_if_next_spawn_fails():
+    child = FakeProcWithState()
+
+    def spawn(cmd, **kwargs):
+        if cmd == ["model_worker"]:
+            raise OSError("cannot spawn model_worker")
+        return child
+
+    with pytest.raises(OSError, match="cannot spawn model_worker"):
+        Supervisor(
+            [("yuki", ["yuki"]), ("model_worker", ["model_worker"])],
+            popen_factory=spawn,
+            sleep=lambda _: None,
+        )
+
+    assert child.terminated == 1
+
+
 def test_terminate_children_terminates_alive():
     child = FakeProcWithState(exit_code=None)
     sup = Supervisor(

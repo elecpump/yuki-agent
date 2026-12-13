@@ -10,7 +10,6 @@ from yuki.cognition.load_gate import LoadGate
 from yuki.config import TtsConfig
 from yuki.logger import get_logger
 
-
 logger = get_logger("yuki.interaction.tts")
 
 _REQUIRED_CHECKPOINTS = (
@@ -36,8 +35,8 @@ class TtsUnavailableError(RuntimeError):
     pass
 
 
-class IndexTTSModel:
-    """Lazy IndexTTS 2.5 adapter with retryable runtime failures."""
+class _LocalTTSModel:
+    """Shared lazy loading and retry handling for local speech models."""
 
     def __init__(
         self,
@@ -59,6 +58,88 @@ class IndexTTSModel:
     @property
     def config_error(self) -> str | None:
         return self._config_error
+
+    def _load(self):
+        if self._config_error is not None:
+            raise TtsUnavailableError(self._config_error)
+        if self._model is not None:
+            return self._model
+        if not self._gate.can_load():
+            raise TtsUnavailableError(self._gate.error_message() or "TTS model unavailable")
+
+        with self._load_lock:
+            if self._config_error is not None:
+                raise TtsUnavailableError(self._config_error)
+            if self._model is not None:
+                return self._model
+            if not self._gate.can_load():
+                raise TtsUnavailableError(self._gate.error_message() or "TTS model unavailable")
+            try:
+                self._validate_config()
+            except ValueError as exc:
+                self._config_error = str(exc)
+                logger.warning("TTS configuration invalid", error=self._config_error)
+                raise TtsUnavailableError(self._config_error) from exc
+            try:
+                self._model = self._create_model()
+            except Exception as exc:
+                self._gate.mark_failure()
+                logger.warning("TTS model load failed", error=str(exc))
+                raise TtsUnavailableError("TTS model load failed") from exc
+            self._gate.mark_success()
+            return self._model
+
+    def warmup(self) -> None:
+        if not self._gate.can_load() or self._config_error is not None or self._model is not None:
+            return
+
+        def run() -> None:
+            try:
+                self._load()
+            except TtsUnavailableError:
+                pass
+
+        threading.Thread(target=run, daemon=True, name="yuki-tts-warmup").start()
+
+    def load(self) -> None:
+        self._load()
+
+    def unload(self) -> None:
+        with self._load_lock:
+            self._model = None
+            self._gate.reset()
+
+    @staticmethod
+    def _tensor_to_pcm(chunk) -> bytes:
+        value = chunk
+        for method in ("detach", "cpu", "contiguous"):
+            operation = getattr(value, method, None)
+            if callable(operation):
+                value = operation()
+        to_numpy = getattr(value, "numpy", None)
+        if callable(to_numpy):
+            value = to_numpy()
+        samples = np.asarray(value)
+        if samples.size == 0:
+            return b""
+        non_singleton = [dimension for dimension in samples.shape if dimension != 1]
+        if samples.ndim > 1 and len(non_singleton) > 1:
+            raise ValueError(f"TTS returned non-mono audio shape {samples.shape}")
+        samples = np.clip(samples.reshape(-1), -32768, 32767).astype(np.int16, copy=False)
+        return samples.tobytes()
+
+    def health(self) -> dict:
+        gate_health = self._gate.health()
+        return {
+            "loaded": self._model is not None,
+            **gate_health,
+            "config_error": self._config_error,
+            "degraded": bool(self._config_error) or bool(gate_health["degraded"]),
+        }
+
+
+class IndexTTSModel(_LocalTTSModel):
+    """Lazy IndexTTS 2.5 adapter."""
 
     def _referenced_local_files(self, cfg_path: Path) -> list[Path]:
         try:
@@ -136,7 +217,7 @@ class IndexTTSModel:
                 import huggingface_hub.constants as hf_constants
 
                 saved_hf_cache = hf_constants.HF_HUB_CACHE
-            except Exception:
+            except (ImportError, AttributeError):
                 hf_constants = None
                 saved_hf_cache = None
             saved_env = os.environ.get("HF_HUB_CACHE")
@@ -156,75 +237,6 @@ class IndexTTSModel:
             model_dir=self._config.model_dir,
             use_bf16=self._config.use_bf16,
         )
-
-    def _load(self):
-        if self._config_error is not None:
-            raise TtsUnavailableError(self._config_error)
-        if self._model is not None:
-            return self._model
-        if not self._gate.can_load():
-            raise TtsUnavailableError(self._gate.error_message() or "TTS model unavailable")
-
-        with self._load_lock:
-            if self._config_error is not None:
-                raise TtsUnavailableError(self._config_error)
-            if self._model is not None:
-                return self._model
-            if not self._gate.can_load():
-                raise TtsUnavailableError(self._gate.error_message() or "TTS model unavailable")
-            try:
-                self._validate_config()
-            except ValueError as exc:
-                self._config_error = str(exc)
-                logger.warning("IndexTTS configuration invalid", error=self._config_error)
-                raise TtsUnavailableError(self._config_error) from exc
-            try:
-                self._model = self._create_model()
-            except Exception as exc:
-                self._gate.mark_failure()
-                logger.warning("IndexTTS model load failed", error=str(exc))
-                raise TtsUnavailableError("IndexTTS model load failed") from exc
-            self._gate.mark_success()
-            return self._model
-
-    def warmup(self) -> None:
-        if not self._gate.can_load() or self._config_error is not None or self._model is not None:
-            return
-
-        def run() -> None:
-            try:
-                self._load()
-            except TtsUnavailableError:
-                pass
-
-        threading.Thread(target=run, daemon=True, name="yuki-tts-warmup").start()
-
-    def load(self) -> None:
-        self._load()
-
-    def unload(self) -> None:
-        with self._load_lock:
-            self._model = None
-            self._gate.reset()
-
-    @staticmethod
-    def _tensor_to_pcm(chunk) -> bytes:
-        value = chunk
-        for method in ("detach", "cpu", "contiguous"):
-            operation = getattr(value, method, None)
-            if callable(operation):
-                value = operation()
-        to_numpy = getattr(value, "numpy", None)
-        if callable(to_numpy):
-            value = to_numpy()
-        samples = np.asarray(value)
-        if samples.size == 0:
-            return b""
-        non_singleton = [dimension for dimension in samples.shape if dimension != 1]
-        if samples.ndim > 1 and len(non_singleton) > 1:
-            raise ValueError(f"IndexTTS returned non-mono audio shape {samples.shape}")
-        samples = np.clip(samples.reshape(-1), -32768, 32767).astype(np.int16, copy=False)
-        return samples.tobytes()
 
     def synthesize_stream(
         self,
@@ -253,12 +265,3 @@ class IndexTTSModel:
                     yield pcm
 
         return generate()
-
-    def health(self) -> dict:
-        gate_health = self._gate.health()
-        return {
-            "loaded": self._model is not None,
-            **gate_health,
-            "config_error": self._config_error,
-            "degraded": bool(self._config_error) or bool(gate_health["degraded"]),
-        }

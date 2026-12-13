@@ -130,7 +130,7 @@ class TextConfig(BaseModel):
     summary_chars: int = Field(500, ge=50)
     key_point_chars: int = Field(160, ge=20)
     provider_timeout_ms: int = Field(80, ge=1)
-    ocr_timeout_ms: int = Field(250, ge=1)
+    ocr_timeout_ms: int = Field(2000, ge=1)
 
 
 class BrainConfig(BaseModel):
@@ -167,11 +167,22 @@ class LocalBrainConfig(BaseModel):
 
 
 class VlmConfig(BaseModel):
-    enabled: bool = True
+    enabled: bool = False
     model: str = "Qwen/Qwen3-VL-8B-Instruct"
     cache_dir: str = ""
+    background_enabled: bool = False
     deep_interval_s: float = Field(300.0, ge=0.0)
     user_bypass_rate_limit: bool = True
+
+
+class OmniParserConfig(BaseModel):
+    enabled: bool = False
+    model_path: str = Field("checkpoints/omniparser/icon_detect_v3/model.pt", min_length=1)
+    device: Literal["cpu", "cuda"] = "cpu"
+    warmup: bool = False
+    image_size: int = Field(640, gt=0, multiple_of=32)
+    confidence_threshold: float = Field(0.05, gt=0.0, le=1.0)
+    timeout_ms: int = Field(6000, ge=1)
 
 
 class SttVadConfig(BaseModel):
@@ -182,6 +193,8 @@ class SttVadConfig(BaseModel):
 
 
 class SttConfig(BaseModel):
+    continuous_listening: bool = False
+    respond_to_verified_speech: bool = False
     enabled: bool = True
     model: str = "iic/SenseVoiceSmall"
     model_dir: str = ""
@@ -200,6 +213,9 @@ class SttConfig(BaseModel):
 
 
 class TtsConfig(BaseModel):
+    backend: Literal["cosyvoice3", "indextts"] = "cosyvoice3"
+    cosyvoice_model_dir: str = "checkpoints/Fun-CosyVoice3-0.5B"
+    cosyvoice_fp16: bool = True
     enabled: bool = False
     cfg_path: str = "checkpoints/config.yaml"
     model_dir: str = "checkpoints"
@@ -331,6 +347,7 @@ class PersonaConfig(BaseModel):
         "用户提到自伤/自杀等危机时,优先表达关怀并建议求助。"
         "可以用工具查询记忆,但不要捏造记忆内容。"
     )
+    companion_voice_enabled: bool = True
     max_versions: int = Field(50, ge=1)
     enable_llm_refine: bool = False
     snapshots_path: str = "data/persona_snapshots.json"
@@ -352,6 +369,7 @@ class Config(BaseModel):
     brain: BrainConfig = Field(default_factory=BrainConfig)
     local_brain: LocalBrainConfig = Field(default_factory=LocalBrainConfig)
     vlm: VlmConfig = Field(default_factory=VlmConfig)
+    omniparser: OmniParserConfig = Field(default_factory=OmniParserConfig)
     stt: SttConfig = Field(default_factory=SttConfig)
     tts: TtsConfig = Field(default_factory=TtsConfig)
     cloud: CloudConfig = Field(default_factory=CloudConfig)
@@ -398,6 +416,7 @@ class Config(BaseModel):
             ("brain", BrainConfig),
             ("local_brain", LocalBrainConfig),
             ("vlm", VlmConfig),
+            ("omniparser", OmniParserConfig),
             ("stt", SttConfig),
             ("tts", TtsConfig),
             ("cloud", CloudConfig),

@@ -35,6 +35,14 @@ class StorageBackend(Protocol):
     ) -> list[dict]: ...
 
     def admin_get(self, memory_id: int) -> dict | None: ...
+    def recent_scenarios(self, since: float) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM memories WHERE state = 'active' AND memory_type = 'scenario' "
+                "AND created_at > ? ORDER BY created_at DESC LIMIT 64", (since,),
+            ).fetchall()
+        return [self._row(row) for row in rows]
+
     def admin_list(
         self,
         *,

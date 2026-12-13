@@ -10,6 +10,7 @@ export interface ChatMessage {
   status?: string;
   reason?: string;
   emotion?: string | null;
+  gesture?: "nod";
   turnId?: number;
   replyToTurnId?: number | null;
 }
@@ -40,12 +41,13 @@ export interface ChatSlice {
   cancelLocal: () => number | null;
   finishLocalCancel: () => void;
   failPendingOnDisconnect: () => void;
-  appendVoiceUserTurn: (turnId: number, text: string, ts: number) => void;
+  appendVoiceUserTurn: (turnId: number, text: string, ts: number, gesture?: "nod") => void;
   appendVoiceReplyTurn: (
     turnId: number,
     replyToTurnId: number | null,
     text: string,
     ts: number,
+    emotion?: string,
   ) => void;
   hydrateHistory: (turns: HistoryTurn[]) => void;
 }
@@ -216,7 +218,7 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
     });
   },
 
-  appendVoiceUserTurn: (turnId, text, ts) => set((state) => ({
+  appendVoiceUserTurn: (turnId, text, ts, gesture) => set((state) => ({
     asrPreview: state.asrPreview && state.asrPreview.ts > ts
       ? state.asrPreview
       : { text: "", session_id: null, ts },
@@ -224,11 +226,11 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
       ? state.messages
       : [
           ...state.messages,
-          { id: `turn-${turnId}`, turnId, role: "user", text, createdAt: ts * 1000 },
+          { id: `turn-${turnId}`, turnId, role: "user", text, gesture, createdAt: ts * 1000 },
         ],
   })),
 
-  appendVoiceReplyTurn: (turnId, replyToTurnId, text, ts) => {
+  appendVoiceReplyTurn: (turnId, replyToTurnId, text, ts, emotion) => {
     set((state) => ({
       messages: state.messages.some((message) => message.turnId === turnId)
         ? state.messages
@@ -238,6 +240,7 @@ export const createChatSlice: StateCreator<ChatSlice, [], [], ChatSlice> = (set,
               id: `turn-${turnId}`,
               turnId,
               replyToTurnId,
+              emotion,
               role: "assistant",
               text,
               createdAt: ts * 1000,

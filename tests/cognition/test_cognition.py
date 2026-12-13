@@ -4,6 +4,7 @@ from yuki.cognition.brain.hub import (
     COGNITION_CHAT_SERVICE,
     SOUL_GET_SERVICE,
 )
+from yuki.cognition.l2.chat import ChatReply
 from yuki.cognition.vlm import VisualUnderstander
 from yuki.config import Config
 from yuki.functions.service import FUNCTIONS_CALL_SERVICE
@@ -432,7 +433,7 @@ def test_cognition_agent_starts_and_stops_soul_reflection_scheduler(
             pass
 
         def chat(self, messages, tools=None, timeout_s=None):
-            return {"choices": [{"message": {"content": "{}"}}]}
+            return ChatReply("{}")
 
     monkeypatch.setattr("yuki.cognition.assembly.CloudClient", FakeCloudClient)
     monkeypatch.setenv("YUKI_CLOUD_API_KEY", "test-key")
@@ -469,7 +470,7 @@ def test_cognition_agent_starts_and_stops_thread_maintenance_scheduler(
             pass
 
         def chat(self, messages, tools=None, timeout_s=None, **kwargs):
-            return {"choices": [{"message": {"content": "摘要"}}]}
+            return ChatReply("摘要")
 
     monkeypatch.setattr("yuki.cognition.assembly.CloudClient", FakeCloudClient)
     monkeypatch.setenv("YUKI_CLOUD_API_KEY", "test-key")
@@ -505,7 +506,7 @@ def test_agent_wires_refine_when_enabled(tmp_path, monkeypatch):
 
         def chat(self, messages, tools=None, timeout_s=None):
             self.calls.append(messages)
-            return {"choices": [{"message": {"content": "精修: " + messages[-1]["content"]}}]}
+            return ChatReply("精修: " + messages[-1]["content"])
 
     fake = FakeCloudClient()
     monkeypatch.setattr("yuki.cognition.assembly.CloudClient", lambda **kw: fake)
@@ -587,7 +588,7 @@ def test_persona_refresh_only_sees_automatic_stable_preferences(tmp_path, monkey
 
         def chat(self, messages, tools=None, timeout_s=None):
             self.calls.append(messages)
-            return {"choices": [{"message": {"content": messages[-1]["content"]}}]}
+            return ChatReply(messages[-1]["content"])
 
     fake = FakeCloudClient()
     monkeypatch.setattr("yuki.cognition.assembly.CloudClient", lambda **kw: fake)
@@ -633,7 +634,7 @@ def test_persona_refresh_does_not_include_direct_user_preference(tmp_path, monke
 
         def chat(self, messages, tools=None, timeout_s=None):
             self.calls.append(messages)
-            return {"choices": [{"message": {"content": messages[-1]["content"]}}]}
+            return ChatReply(messages[-1]["content"])
 
     fake = FakeCloudClient()
     monkeypatch.setattr("yuki.cognition.assembly.CloudClient", lambda **kw: fake)

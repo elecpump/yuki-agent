@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+from dataclasses import replace
+import inspect
 import math
 import threading
 import time
@@ -9,6 +12,7 @@ from concurrent.futures import Future
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from yuki.cognition.brain.companion import Companion, PAUSE, WIN
 from yuki.cognition.brain.classifier import Emotion
 from yuki.cognition.brain.cooldown import CooldownCalculator
 from yuki.cognition.brain.decision_contract import (
@@ -18,8 +22,11 @@ from yuki.cognition.brain.decision_contract import (
 )
 from yuki.cognition.brain.local.router import GateRoute, RouterDecision
 from yuki.cognition.brain.proactive_controller import ProactiveController
+from yuki.cognition.brain.voice_stream import VoiceStream
 from yuki.cognition.context.snapshot import ContextSnapshot
-from yuki.cognition.l2.bridge import DesktopAnalysisUnavailable
+from yuki.cognition.desktop_intent import requests_screen
+from yuki.cognition.l2.chat import CloudError, DesktopAnalysisUnavailable
+from yuki.cognition.l2.failure import L2_UNAVAILABLE_NOTICE, LOOP_HINTS, cloud_failure_hint
 from yuki.logger import get_decision_logger, get_logger
 from yuki.topics import Topics
 
@@ -30,7 +37,6 @@ if TYPE_CHECKING:
 
 logger = get_logger("yuki.cognition.brain.hub")
 
-L2_UNAVAILABLE_NOTICE = "（云端暂时不可用，我先用本地模式陪你。）"
 CRISIS_FALLBACK_REPLY = (
     "我在。你现在的安全最重要：如果你可能会伤害自己，请立刻联系身边可信任的人，"
     "或拨打当地紧急电话/危机热线。先不要一个人扛着，我们把眼前这一刻撑过去。"
@@ -82,6 +88,7 @@ class DecisionHub:
         registry=None,
         trace_logger=None,
         bridge=None,
+        cloud_setup_hint: str | None = None,
         loop=None,
         context=None,
         projector=None,
@@ -95,6 +102,7 @@ class DecisionHub:
         proactive_agent: ProactiveAgent | None = None,
         cooldown_calculator: CooldownCalculator | None = None,
         soul_store: SoulStore | None = None,
+        companion: Companion | None = None,
         proactive_enabled: bool = True,
         proactive_tick_s: float = 30.0,
         activity_suppress_s: float = 30.0,
@@ -107,6 +115,7 @@ class DecisionHub:
         self._registry = registry
         self._trace_logger = trace_logger or get_decision_logger()
         self._bridge = bridge
+        self._cloud_setup_hint = cloud_setup_hint
         self._loop = loop or getattr(bridge, "loop", None)
         self._text_loop = loop or getattr(bridge, "text_loop", self._loop)
         self._local_router = local_router
@@ -131,6 +140,7 @@ class DecisionHub:
         self._projector = projector
         self._cooldown = cooldown_calculator or CooldownCalculator()
         self._clock = clock
+        self._companion = companion
         self._proactive = ProactiveController(
             bus,
             proactive_agent,
@@ -139,6 +149,7 @@ class DecisionHub:
             context=context,
             projector=projector,
             soul_store=soul_store,
+            companion=companion,
             enabled=proactive_enabled,
             tick_s=proactive_tick_s,
             activity_suppress_s=activity_suppress_s,
@@ -250,10 +261,11 @@ class DecisionHub:
         publish_reply: bool,
         voice_ts: float | None = None,
         desktop_analysis: bool = False,
-        stream: _ChatStream | None = None,
+        stream: _ChatStream | VoiceStream | None = None,
     ) -> dict:
         if trigger == TriggerKind.UTTERANCE:
             self._note_utterance()
+            desktop_analysis = desktop_analysis or requests_screen(text)
         result = self._run_turn(
             trigger,
             text,
@@ -332,7 +344,7 @@ class DecisionHub:
         voice_ts: float | None = None,
         desktop_analysis: bool = False,
         desktop_task_id: str | None = None,
-        stream: _ChatStream | None = None,
+        stream: _ChatStream | VoiceStream | None = None,
     ) -> dict:
         with self._decision_lock:
             user_turn_id, snapshot, effective_situation = self._prepare_turn(
@@ -343,6 +355,10 @@ class DecisionHub:
                 desktop_task_id=desktop_task_id,
             )
             if trigger == TriggerKind.UTTERANCE:
+                if publish_reply:
+                    stream = VoiceStream(
+                        lambda part: self._bus.publish(Topics.REPLY, part), self._clock
+                    )
                 try:
                     result = self._handle_utterance(
                         text,
@@ -353,17 +369,26 @@ class DecisionHub:
                         desktop_task_id=desktop_task_id,
                         stream=stream,
                     )
+                    if isinstance(stream, VoiceStream) and result is not None:
+                        stream.finish(result)
                 except Exception:
+                    if isinstance(stream, VoiceStream):
+                        stream.reset()
                     self._mark_response(user_turn_id, "failed")
                     raise
             else:
                 result = self._result("", False, reason="silent", route="silent")
             if result is not None:
-                return self._finish_turn(
-                    trigger, result, user_turn_id, effective_situation,
-                    publish_reply=publish_reply,
-                    desktop_task_id=desktop_task_id,
-                )
+                try:
+                    return self._finish_turn(
+                        trigger, result, user_turn_id, effective_situation,
+                        publish_reply=publish_reply,
+                        desktop_task_id=desktop_task_id,
+                    )
+                except Exception:
+                    if isinstance(stream, VoiceStream):
+                        stream.reset()
+                    raise
 
         try:
             result = self._handle_desktop_analysis(text, task_id=desktop_task_id)
@@ -403,6 +428,8 @@ class DecisionHub:
                         "turn_id": user_turn_id,
                         "reply_to_turn_id": None,
                         "text": text,
+                        **({"gesture": "nod"} if self._companion and PAUSE.fullmatch(text.strip())
+                           else {}),
                         "ts": voice_ts if isinstance(voice_ts, (int, float)) else self._clock(),
                     },
                 )
@@ -463,6 +490,8 @@ class DecisionHub:
                 except Exception:
                     self._mark_response(user_turn_id, "failed")
                     raise
+            elif result["reason"] == "nod":
+                self._mark_response(user_turn_id, "completed")
             elif trigger == TriggerKind.UTTERANCE and result["reason"] == "interrupted":
                 self._mark_response(user_turn_id, "interrupted")
             elif desktop_task_id is not None:
@@ -477,13 +506,14 @@ class DecisionHub:
                         "turn_id": agent_turn_id,
                         "reply_to_turn_id": user_turn_id,
                         "text": rendered,
+                        **({"emotion": emotion_value} if self._companion else {}),
                         "ts": reply_ts,
                     },
                 )
-            self._bus.publish(
-                Topics.REPLY,
-                final_reply_payload(rendered, reply_ts, emotion_value, reply_id),
-            )
+            payload = final_reply_payload(rendered, reply_ts, emotion_value, reply_id)
+            if "stream_tail" in result:
+                payload["stream_tail"] = result["stream_tail"]
+            self._bus.publish(Topics.REPLY, payload)
 
         if trigger == TriggerKind.UTTERANCE:
             self._utterance_count += 1
@@ -553,7 +583,7 @@ class DecisionHub:
         publish_reply: bool,
         desktop_analysis: bool = False,
         desktop_task_id: str | None = None,
-        stream: _ChatStream | None = None,
+        stream: _ChatStream | VoiceStream | None = None,
     ) -> dict | None:
         decision = None
         if self._local_enabled and self._local_router is not None:
@@ -582,6 +612,18 @@ class DecisionHub:
                 return None
             return self._handle_desktop_analysis(text, task_id=None)
 
+        if self._companion is not None:
+            self._companion.observe(text)
+            if publish_reply and PAUSE.fullmatch(text.strip()):
+                return self._result("", False, reason="nod", route="silent")
+            snapshot = self._companion.project(snapshot, text) or snapshot
+            if snapshot.topic_id is not None and not self._companion.commit(snapshot):
+                snapshot = replace(snapshot, topic_id=None, companion_hint="")
+            if (decision is not None and decision.emotion == "neutral"
+                    and WIN.search(text) and self._companion.affect() == "有点高兴"):
+                decision = replace(decision, emotion=Emotion.JOY.value)
+        if isinstance(stream, VoiceStream) and decision is not None:
+            stream.emotion = decision.emotion
         if decision is None:
             return self._cloud_or_notice(
                 text,
@@ -614,7 +656,7 @@ class DecisionHub:
         if not text.strip():
             reply = "请告诉我你想分析屏幕上的什么。"
         elif self._bridge is None:
-            reply = "桌面分析需要启用云端模型。"
+            reply = self._cloud_setup_hint or "桌面分析需要启用云端模型。"
             reason = "desktop_analysis_unavailable"
         else:
             try:
@@ -622,8 +664,11 @@ class DecisionHub:
             except DesktopAnalysisUnavailable as exc:
                 reply = str(exc)
                 reason = "desktop_analysis_unavailable"
-            except Exception:
-                logger.warning("desktop analysis failed", exc_info=True)
+            except CloudError as exc:
+                reply = cloud_failure_hint(exc)
+                reason = "desktop_analysis_failed"
+            except Exception as exc:
+                logger.warning("desktop analysis failed", error_type=type(exc).__name__)
                 reply = "这次桌面分析未能完成，请稍后再试。"
                 reason = "desktop_analysis_failed"
         spoke = task_id is None or reason == "desktop_analysis"
@@ -636,7 +681,7 @@ class DecisionHub:
         decision: RouterDecision,
         *,
         publish_reply: bool,
-        stream: _ChatStream | None = None,
+        stream: _ChatStream | VoiceStream | None = None,
     ) -> dict:
         if self._local_composer is None:
             return self._cloud_or_notice(
@@ -652,7 +697,16 @@ class DecisionHub:
             generate_stream = getattr(self._local_composer, "generate_stream", None)
             if stream is not None and callable(generate_stream):
                 parts: list[str] = []
+                started = self._clock()
                 for delta in generate_stream(text, snapshot=snapshot, memory=self._memory):
+                    if isinstance(stream, VoiceStream):
+                        with self._probe_lock:
+                            interrupted = self._pending_input_ts > started
+                        if interrupted:
+                            return self._result(
+                                "", False, reason="interrupted", route=decision.route,
+                                reply_id=stream.reply_id,
+                            )
                     visible = delta if parts else delta.lstrip()
                     if visible:
                         stream.emit(visible)
@@ -661,8 +715,16 @@ class DecisionHub:
             else:
                 rendered = self._local_composer.generate(text, snapshot=snapshot, memory=self._memory)
         except Exception as exc:
-            if stream is not None and stream.sent_text:
+            if isinstance(stream, _ChatStream) and stream.sent_text:
                 raise RuntimeError("文本回复生成中断。") from exc
+            if isinstance(stream, VoiceStream):
+                already_spoken = stream.sent_text
+                stream.reset()
+                if already_spoken:
+                    return self._result(
+                        "本地回复中断了，请再试一次。", True,
+                        reason="local_stream_failed", route=decision.route,
+                    )
             logger.warning("local reply failed, falling back to cloud", exc_info=True)
             return self._cloud_or_notice(
                 text,
@@ -700,7 +762,7 @@ class DecisionHub:
         reason: str,
         emotion: str = "neutral",
         publish_reply: bool = True,
-        stream: _ChatStream | None = None,
+        stream: _ChatStream | VoiceStream | None = None,
     ) -> dict:
         cloud = self._call_cloud(text, snapshot, publish_reply=publish_reply, stream=stream)
         if cloud["interrupted"]:
@@ -712,10 +774,14 @@ class DecisionHub:
                 reply_id=cloud["reply_id"],
             )
         if cloud["failed"] or not cloud["spoke"]:
-            if stream is not None and stream.sent_text:
-                raise RuntimeError("文本回复生成中断。")
+            hint = cloud.get("hint") or L2_UNAVAILABLE_NOTICE
+            logger.warning("cloud reply failed", hint=hint, reply_id=cloud["reply_id"])
+            if isinstance(stream, _ChatStream) and stream.sent_text:
+                raise RuntimeError("文本回复生成中断。" + hint)
+            if isinstance(stream, VoiceStream):
+                stream.reset()
             return self._result(
-                L2_UNAVAILABLE_NOTICE,
+                hint,
                 True,
                 reason="l2_unavailable_fallback",
                 route=GateRoute.CLOUD,
@@ -738,7 +804,7 @@ class DecisionHub:
         *,
         crisis: bool = False,
         publish_reply: bool,
-        stream: _ChatStream | None = None,
+        stream: _ChatStream | VoiceStream | None = None,
     ) -> dict:
         loop = self._loop if publish_reply else self._text_loop
         if loop is not None:
@@ -750,11 +816,12 @@ class DecisionHub:
                 publish_reply=publish_reply,
                 stream=stream,
             )
-        rendered, spoke, failed = self._try_cloud(text, snapshot)
+        rendered, hint = self._try_cloud(text, snapshot)
         return {
             "rendered": rendered,
-            "spoke": spoke,
-            "failed": failed,
+            "spoke": bool(rendered),
+            "failed": not rendered,
+            "hint": hint,
             "interrupted": False,
             "reply_id": uuid.uuid4().hex,
         }
@@ -767,9 +834,9 @@ class DecisionHub:
         *,
         crisis: bool = False,
         publish_reply: bool,
-        stream: _ChatStream | None = None,
+        stream: _ChatStream | VoiceStream | None = None,
     ) -> dict:
-        reply_id = uuid.uuid4().hex
+        reply_id = stream.reply_id if isinstance(stream, VoiceStream) else uuid.uuid4().hex
         started = self._clock()
         transition_sent = False
 
@@ -792,6 +859,12 @@ class DecisionHub:
                 return self._pending_input_ts > started
 
         try:
+            if isinstance(stream, VoiceStream):
+                params = inspect.signature(loop.run).parameters
+                if "on_delta" not in params and not any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    stream = None  # Legacy voice loops return one complete reply.
             result = loop.run(
                 text,
                 snapshot,
@@ -803,9 +876,9 @@ class DecisionHub:
                 interrupt_check=interrupt_check if publish_reply else None,
                 **({"on_delta": stream.emit} if stream is not None else {}),
             )
-        except Exception:
-            logger.warning("agent loop failed", exc_info=True)
+        except Exception as exc:
             return {
+                "hint": cloud_failure_hint(exc),
                 "rendered": "",
                 "spoke": False,
                 "failed": True,
@@ -834,6 +907,7 @@ class DecisionHub:
         reply = (result.get("text") or "").strip()
         failed = bool(result.get("failed")) or not reply
         return {
+            "hint": LOOP_HINTS.get(result.get("failure_reason")),
             "rendered": "" if failed else reply,
             "spoke": not failed,
             "failed": failed,
@@ -841,18 +915,16 @@ class DecisionHub:
             "reply_id": reply_id,
         }
 
-    def _try_cloud(self, text: str, snapshot: ContextSnapshot | None) -> tuple[str, bool, bool]:
+    def _try_cloud(
+        self, text: str, snapshot: ContextSnapshot | None
+    ) -> tuple[str, str | None]:
         if self._bridge is None:
-            return "", False, True
+            return "", self._cloud_setup_hint
         try:
             reply = self._bridge.generate(text, snapshot, self._memory)
-        except Exception:
-            logger.warning("cloud bridge failed", exc_info=True)
-            return "", False, True
-        reply = (reply or "").strip()
-        if not reply:
-            return "", False, True
-        return reply, True, False
+        except Exception as exc:
+            return "", cloud_failure_hint(exc)
+        return (reply or "").strip(), None
 
     def _result(
         self,
@@ -931,6 +1003,11 @@ def build_brain(
         memory=memory,
         registry=registry,
         bridge=bridge,
+        cloud_setup_hint=(
+            "云端模型未启用，请在配置中开启 cloud.enabled 并重启服务。"
+            if not cfg.cloud.enabled
+            else "未读取到云端 API 密钥，请配置密钥并重启服务。"
+        ),
         context=context,
         projector=projector,
         local_router=local_router,
@@ -943,6 +1020,13 @@ def build_brain(
         proactive_agent=proactive_agent,
         cooldown_calculator=cooldown_calculator,
         soul_store=soul_store,
+        companion=(
+            Companion(memory, Path(getattr(memory, "db_path", None) or cfg.memory.db_path).with_suffix(
+                ".callbacks.json"
+            ))
+            if memory is not None and cfg.persona.companion_voice_enabled
+            and cfg.persona_name.casefold() == "yuki" else None
+        ),
         proactive_enabled=cfg.brain.proactive_enabled,
         proactive_tick_s=cfg.brain.proactive_tick_s,
         activity_suppress_s=cfg.brain.activity_suppress_s,

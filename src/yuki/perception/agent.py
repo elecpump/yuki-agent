@@ -2,7 +2,7 @@ from yuki.config import Config
 from yuki.health import HealthStatus
 from yuki.perception.observation import StableContentObservation
 from yuki.perception.audio import AudioCapture
-from yuki.perception.capture import FrameStrategy, WgcCapture, make_frame_service
+from yuki.perception.capture import FrameStrategy, SnapshotCapture, WgcCapture, make_frame_service
 from yuki.perception.scroll import ScrollHook, ScrollIdleDetector
 from yuki.perception.system_monitor import ForegroundProbe, SystemMonitor
 from yuki.perception.text import build_text_services
@@ -46,13 +46,17 @@ class PerceptionAgent(ProcessAgent):
                     0 if foreground.get("app") == DESKTOP_APP_NAME else foreground.get("hwnd", 0)
                 )
             gate_hwnd = hwnd
-            capture = WgcCapture(hwnd or 0)
+            capture = SnapshotCapture(hwnd or 0, self.config.perception.dwell_s)
         elif isinstance(capture, WgcCapture):
             gate_hwnd = capture.window_hwnd
 
+        desktop_focused = False
+
         def on_focus_changed(payload: dict) -> None:
+            nonlocal desktop_focused
             # Keep the external capture target while composing a desktop analysis request.
-            if payload.get("app") == DESKTOP_APP_NAME:
+            desktop_focused = payload.get("app") == DESKTOP_APP_NAME
+            if desktop_focused:
                 return
             hwnd = payload.get("hwnd")
             if hwnd is not None and hasattr(capture, "update_window"):
@@ -73,8 +77,12 @@ class PerceptionAgent(ProcessAgent):
             wake_word = WakeWordDetector(self.bus, self.config.wake_word)
 
         def on_scroll() -> None:
+            if desktop_focused:
+                return
             idle.on_scroll_activity()
             observation.on_scroll_activity()
+            if isinstance(capture, SnapshotCapture):
+                capture.schedule()
 
         scroll_hook = self._scroll_hook or ScrollHook(on_scroll=on_scroll)
 
@@ -110,7 +118,7 @@ class PerceptionAgent(ProcessAgent):
         scroll_hook.start()
 
     def teardown(self) -> None:
-        for key in ("scroll_hook", "capture", "monitor", "audio", "wake_word", "observation"):
+        for key in ("scroll_hook", "capture", "monitor", "audio", "wake_word", "observation", "text"):
             comp = self._components.get(key)
             if comp is not None:
                 try:

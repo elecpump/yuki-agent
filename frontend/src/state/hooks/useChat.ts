@@ -54,13 +54,14 @@ export function useChat(): ChatActions {
       } else if (message.type === "voice_turn") {
         const turn = (message as VoiceTurnMessage).data;
         if (turn.kind === "user") {
-          state.appendVoiceUserTurn(turn.turn_id, turn.text, turn.ts);
+          state.appendVoiceUserTurn(turn.turn_id, turn.text, turn.ts, turn.gesture);
         } else {
           state.appendVoiceReplyTurn(
             turn.turn_id,
             turn.reply_to_turn_id,
             turn.text,
             turn.ts,
+            turn.emotion,
           );
         }
       }

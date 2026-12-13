@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 from collections import deque
@@ -9,6 +10,16 @@ from yuki.logger import get_logger
 logger = get_logger("yuki.cognition.asr_session")
 
 
+# Only promote likely direct addresses to user turns. Ambient transcripts
+# stay local and do not reach the chat, memory or proactive event handlers.
+_DIRECT_ADDRESS = re.compile(
+    r"^(?:(?:你好|嗨|嘿|喂|哈喽|hey|hi)[\W_]*)?"
+    r"(?:yuki(?![a-z])|优姬|优纪|由纪|尤奇|柚希|小雪)"
+    r"|^(?:请问一下|请问你|(?:请|麻烦)?你?(?:能不能|可以|能)?帮我|你觉得|你怎么看)",
+    re.IGNORECASE,
+)
+
+
 class AsrSession:
     """ASR 状态机：idle→listening→speaking/processing→idle，含 pre-roll 与超时回退。
 
@@ -18,6 +29,7 @@ class AsrSession:
     def __init__(
         self,
         *,
+        continuous_listening: bool = False,
         listen_timeout_s: float = 10.0,
         listen_window_s: float = 5.0,
         pre_roll_s: float = 1.2,
@@ -51,6 +63,13 @@ class AsrSession:
         self._session_id: int | None = None
         self._last_activity = self._clock()
         self._current_timeout_s = self._listen_timeout_s
+        self._continuous = continuous_listening
+        self._armed = continuous_listening
+        self._open_until = 0.0
+        self._reply_deadline = 0.0
+        self._speech_started: float | None = None
+        if continuous_listening:
+            self.begin(automatic=True)
 
     @property
     def state(self) -> str:
@@ -74,18 +93,33 @@ class AsrSession:
 
     def cancel(self) -> dict:
         with self._lock:
+            self._armed = False
+            self._open_until = 0.0
+            self._reply_deadline = 0.0
             self.return_to_idle()
             self._pre_roll.clear()
             return self.snapshot()
 
-    def begin(self) -> list:
+    def restart(self, active: bool) -> None:
+        """Discard queued audio and transcripts across voiceprint mode changes."""
+        with self._lock:
+            self.cancel()
+            if active:
+                self._armed = self._continuous
+                self.begin(automatic=True)
+
+    def begin(self, *, automatic: bool = False) -> list:
         """on_awake：idle→listening，返回需回灌的 pre-roll 帧。"""
         with self._lock:
+            if self._continuous and not automatic and self._state != "tts":
+                self._armed = True
+                self._open_until = self._clock() + self._listen_timeout_s
             if self._state != "idle":
                 return []
             self._generation += 1
             self._session_id = self._generation
             self._state = "listening"
+            self._speech_started = None
             self._listening = True
             self._last_activity = self._clock()
             self._current_timeout_s = self._listen_timeout_s
@@ -98,7 +132,8 @@ class AsrSession:
         with self._lock:
             if self._state == "tts":
                 return False
-            self._pre_roll.append(samples)
+            if not self._continuous:
+                self._pre_roll.append(samples)
             if not self._listening:
                 return False
             self._add_frame_locked(samples)
@@ -112,6 +147,8 @@ class AsrSession:
 
     def _add_frame_locked(self, samples) -> None:
         self._speech_buffer.add_frame(samples)
+        if self._listening and self.has_speech() and self._speech_started is None:
+            self._speech_started = self._clock()
         if self._listening and self._state != "processing" and self.has_speech():
             self._state = "speaking"
             self._last_activity = self._clock()
@@ -129,6 +166,7 @@ class AsrSession:
             if not self._listening or self._session_id != session_id:
                 return False
             self._partial_revision += 1
+            self._speech_started = None
             self._state = "processing"
             self._last_activity = self._clock()
             return True
@@ -139,8 +177,31 @@ class AsrSession:
                 return False
             return self._listening and self._session_id == session_id
 
+    def in_conversation(self) -> bool:
+        # Use speech onset so a long answer can finish after the window expires.
+        with self._lock:
+            start = self._speech_started
+            return (self._clock() if start is None else start) < self._open_until
+
+    def accept_transcript(
+        self, session_id: int | None, text: str, *,
+        follow_up: bool = False, verified_speech: bool = False,
+    ) -> bool:
+        with self._lock:
+            if not self.is_current(session_id):
+                return False
+            if not self._continuous:
+                return True
+            if not (verified_speech or follow_up or _DIRECT_ADDRESS.match(text.strip())):
+                return False
+            self._open_until = self._clock() + self._listen_window_s
+            self._reply_deadline = self._clock() + 30.0
+            return True
+
     def partial_ticket(self) -> tuple[int, int] | None:
         with self._lock:
+            if self._continuous and not self.in_conversation():
+                return None
             if self._session_id is None or self._state not in {"listening", "speaking"}:
                 return None
             return self._session_id, self._partial_revision
@@ -176,7 +237,7 @@ class AsrSession:
 
     def check_due(self) -> bool:
         with self._lock:
-            if self._state != "listening":
+            if self._continuous or self._state != "listening":
                 return False
             if self._current_timeout_s <= 0:
                 return False
@@ -212,7 +273,7 @@ class AsrSession:
             self._speech_buffer.reset()
 
     def exit_tts(self) -> None:
-        """Return from TTS ducking to idle without reviving a stale ASR session."""
+        """Resume continuous listening in a fresh session unless cancelled."""
         with self._lock:
             if self._state != "tts":
                 return
@@ -223,6 +284,11 @@ class AsrSession:
             self._current_timeout_s = self._listen_timeout_s
             self._pre_roll.clear()
             self._speech_buffer.reset()
+            if self._armed:
+                if self._clock() < self._reply_deadline:
+                    self._open_until = self._clock() + self._listen_window_s
+                self._reply_deadline = 0.0
+                self.begin(automatic=True)
 
     def reset(self) -> None:
         with self._lock:

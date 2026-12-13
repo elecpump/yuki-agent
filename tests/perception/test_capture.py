@@ -269,3 +269,87 @@ def test_wgc_on_frame_callback_stores_real_png():
     assert meta["width"] == 64
     assert meta["height"] == 48
     assert "ts" in meta
+
+
+def test_switch_and_stop_release_native_threads_and_ignore_late_frames(monkeypatch):
+    from unittest.mock import Mock
+
+    first, second = Mock(), Mock()
+    factory = Mock(side_effect=[first, second])
+    monkeypatch.setitem(sys.modules, "windows_capture", types.SimpleNamespace(WindowsCapture=factory))
+    capture = WgcCapture(1001)
+    capture.on_frame = Mock()
+    encode = Mock(return_value=b"png")
+    monkeypatch.setattr(capture, "_frame_to_png", encode)
+    capture.start()
+    old = first.frame_handler
+    capture.update_window(2002)
+    first.start_free_threaded.return_value.stop.assert_called_once_with()
+    frame = FakeNativeFrame(np.zeros((8, 8, 4), dtype=np.uint8))
+    old(frame, None)
+    encode.assert_not_called()
+    second.frame_handler(frame, None)
+    assert capture.on_frame.call_args.args[1]["hwnd"] == 2002
+    capture.stop()
+    capture.stop()
+    second.start_free_threaded.return_value.stop.assert_called_once_with()
+    second.frame_handler(frame, None)
+    encode.assert_called_once()
+
+
+def test_capture_throttles_before_png_encoding(monkeypatch):
+    from unittest.mock import Mock
+
+    clock = [10.0]
+    monkeypatch.setattr("yuki.perception.capture.time.monotonic", lambda: clock[0])
+    cap = WgcCapture(123, min_update_interval=300)
+    cap.on_frame = Mock()
+    encode = Mock(return_value=b"png")
+    monkeypatch.setattr(cap, "_frame_to_png", encode)
+    frame = FakeNativeFrame(np.zeros((8, 8, 4), dtype=np.uint8))
+    for t in [10.0, 10.02, 10.1, 10.31]:
+        clock[0] = t
+        cap._handle_frame(frame, None)
+    assert encode.call_count == 2
+
+
+def test_snapshot_capture_only_runs_after_settling_or_explicit_request(monkeypatch):
+    import threading
+    import time
+    from yuki.perception import capture as mod
+
+    calls = []
+    stopped = threading.Event()
+
+    class Native:
+        def __init__(self, hwnd):
+            self.hwnd = hwnd
+
+        def start(self):
+            calls.append(self.hwnd)
+            self.on_frame(b"png", dict(width=1, height=1, ts=time.time(), hwnd=self.hwnd))
+
+        def stop(self):
+            stopped.set()
+
+    monkeypatch.setattr(mod, "WgcCapture", Native)
+    cap = mod.SnapshotCapture(0, dwell_s=0.05)
+    bus = FakeBus()
+    make_frame_service(bus, cap, FakeStrategy(True))
+    cap.start()
+    try:
+        cap.update_window(1)
+        cap.update_window(2)
+        cap.schedule()
+        assert not calls
+        assert stopped.wait(1)
+        assert bus.services["frame"]({})["hwnd"] == 2
+        time.sleep(0.1)
+        assert calls == [2]
+        assert bus.services["frame"]({"refresh": True})["frame_id"] == 2
+        assert calls == [2, 2]
+        cap.schedule()
+    finally:
+        cap.stop()
+    time.sleep(0.1)
+    assert calls == [2, 2]

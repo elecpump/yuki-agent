@@ -159,7 +159,7 @@ def _wait_for_situation_layer(bus, layer, timeout=1.0):
 
 def test_pipeline_focus_publishes_situation_update():
     bus = FakeBus()
-    build_pipeline(bus, vlm=FakeVLM(),                    stt=FakeSTT(), frame_client=FakeFrameClient())
+    _make_pipeline(bus=bus, background_vlm_enabled=True)
     bus.subscriptions[Topics.FOCUS_CHANGED][0]("event/focus_changed",
         {"app": "chrome", "url": "https://x.com/a", "title": "A"})
     payload = _wait_for_situation_layer(bus, "deep")
@@ -175,7 +175,7 @@ def test_pipeline_focus_publishes_situation_update():
 
 def test_pipeline_content_ready_publishes_situation_update():
     bus = FakeBus()
-    build_pipeline(bus, vlm=FakeVLM(),                    stt=FakeSTT(), frame_client=FakeFrameClient())
+    _make_pipeline(bus=bus, background_vlm_enabled=True)
     bus.subscriptions[Topics.CONTENT_READY][0](
         "event/perception/content_ready",
         {"app": "chrome", "url": "https://x.com/a", "title": "A", "reason": "scroll_idle"},
@@ -195,7 +195,7 @@ def test_pipeline_content_ready_publishes_situation_update():
 def test_pipeline_content_ready_uses_latest_frame_not_payload_id():
     bus = FakeBus()
     frame_client = FakeFrameClient()
-    build_pipeline(bus, vlm=FakeVLM(),                    stt=FakeSTT(), frame_client=frame_client)
+    _make_pipeline(bus=bus, frame_client=frame_client, background_vlm_enabled=True)
 
     bus.subscriptions[Topics.CONTENT_READY][0](
         "event/perception/content_ready",
@@ -232,6 +232,7 @@ def test_pipeline_content_ready_uses_text_evidence_before_vlm():
         stt=FakeSTT(),
         frame_client=FakeFrameClient(),
         text_client=text_client,
+        background_vlm_enabled=True,
     )
 
     bus.subscriptions[Topics.CONTENT_READY][0](
@@ -255,6 +256,24 @@ def test_pipeline_content_ready_uses_text_evidence_before_vlm():
     assert payload["key_points"] == ["- first point", "- second point"]
 
 
+def test_default_screen_observation_does_not_call_vlm_until_explicit_request():
+    bus = FakeBus()
+    vlm = FakeVLM()
+    pipeline = _make_pipeline(bus=bus, vlm=vlm, text_client=FakeTextClient())
+    try:
+        pipeline.on_content_ready(Topics.CONTENT_READY, {"title": "Screen"})
+        pipeline.check_deep_due()
+        fast = _wait_for_situation_layer(bus, "fast")
+        assert fast["reason"] == "no_text"
+        assert vlm.understand_calls == []
+
+        result = pipeline.understand_screen_deep()
+        assert result["topic"] == "climate"
+        assert len(vlm.understand_calls) == 1
+    finally:
+        pipeline.close()
+
+
 def test_pipeline_skips_unidentified_frames():
     class UnidentifiedFrameClient:
         def get_latest(self):
@@ -272,6 +291,7 @@ def test_pipeline_skips_unidentified_frames():
         vlm=vlm,
         stt=FakeSTT(),
         frame_client=UnidentifiedFrameClient(),
+        background_vlm_enabled=True,
     )
 
     bus.subscriptions[Topics.CONTENT_READY][0](
@@ -471,6 +491,51 @@ def test_pipeline_latest_frame_and_current_text_use_clients():
     assert frame["frame_id"] == 1
 
 
+def test_screen_elements_waits_for_the_new_foreground_window_frame():
+    frame_client = FakeFrameClient()
+    frame_client.latest["hwnd"] = 123
+    detected = []
+
+    def extract(frame):
+        detected.append(frame["hwnd"])
+        return {"elements": [], "degraded": False}
+
+    pipeline = _make_pipeline(frame_client=frame_client, screen_element_extractor=extract)
+    try:
+        pipeline.on_focus_changed(
+            Topics.FOCUS_CHANGED, {"hwnd": 456, "content_ready_deferred": True},
+        )
+        result = pipeline.screen_elements()
+        assert result["reason"] == "frame_window_mismatch"
+        assert result["hwnd"] == 123
+        assert detected == []
+
+        frame_client.latest.update(hwnd=456, frame_id=2, ts=2.0)
+        assert pipeline.screen_elements()["degraded"] is False
+        assert detected == [456]
+    finally:
+        pipeline.close()
+
+
+def test_screen_elements_discards_detection_if_foreground_switches_during_inference():
+    frame_client = FakeFrameClient()
+    frame_client.latest["hwnd"] = 123
+
+    def extract(frame):
+        pipeline.on_focus_changed(
+            Topics.FOCUS_CHANGED, {"hwnd": 456, "content_ready_deferred": True},
+        )
+        return {"elements": [{"bbox": [0, 0, 4, 4]}], "degraded": False}
+
+    pipeline = _make_pipeline(frame_client=frame_client, screen_element_extractor=extract)
+    try:
+        result = pipeline.screen_elements()
+        assert result["reason"] == "frame_window_mismatch"
+        assert result["elements"] == []
+    finally:
+        pipeline.close()
+
+
 def test_pipeline_stt_on_mic_publishes_utterance():
     sb = FakeSpeechBuffer()
     bus = FakeBus()
@@ -605,7 +670,7 @@ def test_pipeline_discards_stale_stt_result():
 
 def test_pipeline_focus_passes_decoded_pil_image_to_vlm():
     vlm = FakeVLM()
-    pipeline = _make_pipeline(vlm=vlm)
+    pipeline = _make_pipeline(vlm=vlm, background_vlm_enabled=True)
     pipeline.on_focus_changed("event/focus", {"title": "t", "url": "u"})
     deadline = time.monotonic() + 1.0
     while not vlm.understand_calls and time.monotonic() < deadline:
@@ -617,7 +682,7 @@ def test_pipeline_focus_passes_decoded_pil_image_to_vlm():
 
 def test_pipeline_focus_cache_key_uses_source_id_and_image_fingerprint():
     vlm = FakeVLM()
-    pipeline = _make_pipeline(vlm=vlm)
+    pipeline = _make_pipeline(vlm=vlm, background_vlm_enabled=True)
     pipeline.on_focus_changed(
         "event/focus_changed", {"title": "T", "url": "https://x.com/a", "scroll_percent": 30}
     )
@@ -637,7 +702,9 @@ def test_scroll_band_clamps_to_valid_range():
 def test_pipeline_focus_skips_placeholder_frame():
     vlm = FakeVLM()
     bus = FakeBus()
-    build_pipeline(bus, vlm=vlm,                    stt=FakeSTT(), frame_client=FakeFrameClient(png=""))
+    _make_pipeline(
+        bus=bus, vlm=vlm, frame_client=FakeFrameClient(png=""), background_vlm_enabled=True,
+    )
     bus.subscriptions[Topics.FOCUS_CHANGED][0]("event/focus_changed", {"title": "t", "url": "u"})
     fast = _wait_for_situation_layer(bus, "fast")
     assert vlm.understand_calls == []
@@ -659,7 +726,7 @@ def test_pipeline_focus_publishes_degraded_on_vlm_failure():
                     "key_points": [], "degraded": True, "reason": "inference_failed"}
 
     bus = FakeBus()
-    build_pipeline(bus, vlm=BoomVLM(), stt=FakeSTT(), frame_client=FakeFrameClient())
+    _make_pipeline(bus=bus, vlm=BoomVLM(), background_vlm_enabled=True)
     bus.subscriptions[Topics.FOCUS_CHANGED][0]("event/focus_changed", {"title": "t", "url": "u"})
     event = _wait_for_situation_layer(bus, "deep")
     assert event["degraded"] is True
@@ -685,6 +752,7 @@ def test_pipeline_content_ready_does_not_block_on_slow_vlm():
         vlm=vlm,
         stt=FakeSTT(),
         frame_client=FakeFrameClient(),
+        background_vlm_enabled=True,
     )
 
     started = time.monotonic()
@@ -715,7 +783,7 @@ def test_fast_and_deep_workers_do_not_block_each_other():
 
     bus = FakeBus()
     vlm = BlockingVLM()
-    pipeline = _make_pipeline(bus=bus, vlm=vlm)
+    pipeline = _make_pipeline(bus=bus, vlm=vlm, background_vlm_enabled=True)
     pipeline.on_content_ready("event/perception/content_ready", {"title": "t", "url": "u"})
 
     fast = _wait_for_situation_layer(bus, "fast")
@@ -740,7 +808,7 @@ def test_deep_rate_limiter_blocks_until_interval():
 def test_content_ready_deep_is_rate_limited():
     bus = FakeBus()
     vlm = FakeVLM()
-    pipeline = _make_pipeline(bus=bus, vlm=vlm)
+    pipeline = _make_pipeline(bus=bus, vlm=vlm, background_vlm_enabled=True)
 
     pipeline.on_content_ready("event/perception/content_ready", {"title": "t", "url": "u"})
     _wait_for_situation_layer(bus, "deep")
@@ -769,7 +837,9 @@ def test_deep_cache_only_reuses_unchanged_screen_content(monkeypatch):
     monkeypatch.setattr(vlm, "_infer", infer)
     frame_client = FakeFrameClient()
     bus = FakeBus()
-    pipeline = _make_pipeline(bus=bus, vlm=vlm, frame_client=frame_client, deep_interval_s=0)
+    pipeline = _make_pipeline(
+        bus=bus, vlm=vlm, frame_client=frame_client, deep_interval_s=0, background_vlm_enabled=True,
+    )
     try:
         for frame_id, red in ((1, 10), (2, 200), (3, 200)):
             frame_client.latest.update(
@@ -789,7 +859,9 @@ def test_deep_cache_only_reuses_unchanged_screen_content(monkeypatch):
 def test_periodic_check_refreshes_new_frames_from_same_source():
     frame_client = FakeFrameClient()
     bus = FakeBus()
-    pipeline = _make_pipeline(bus=bus, frame_client=frame_client, deep_interval_s=0)
+    pipeline = _make_pipeline(
+        bus=bus, frame_client=frame_client, deep_interval_s=0, background_vlm_enabled=True,
+    )
     try:
         pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/doc"})
         assert _wait_for_situation_layer(bus, "deep")["frame_id"] == 1
@@ -817,7 +889,9 @@ def test_deep_result_is_discarded_after_newer_observation(monkeypatch):
     monkeypatch.setattr(vlm, "understand", understand)
     frame_client = FakeFrameClient()
     bus = FakeBus()
-    pipeline = _make_pipeline(bus=bus, vlm=vlm, frame_client=frame_client, deep_interval_s=0)
+    pipeline = _make_pipeline(
+        bus=bus, vlm=vlm, frame_client=frame_client, deep_interval_s=0, background_vlm_enabled=True,
+    )
     try:
         pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/doc"})
         assert started.wait(timeout=1)
@@ -841,7 +915,7 @@ def test_periodic_check_retries_degraded_result_for_same_frame(monkeypatch):
 
     monkeypatch.setattr(vlm, "understand", understand)
     bus = FakeBus()
-    pipeline = _make_pipeline(bus=bus, vlm=vlm, deep_interval_s=0)
+    pipeline = _make_pipeline(bus=bus, vlm=vlm, deep_interval_s=0, background_vlm_enabled=True)
     try:
         pipeline.on_content_ready(Topics.CONTENT_READY, {"url": "https://x.com/doc"})
         assert _wait_for_situation_layer(bus, "deep")["degraded"] is True
@@ -946,6 +1020,7 @@ def test_periodic_check_fills_missing_deep_result():
     pipeline = _make_pipeline(
         bus=bus,
         vlm=vlm,
+        background_vlm_enabled=True,
         text_client=FakeTextClient({
             "source": "dom",
             "text": "Document heading",

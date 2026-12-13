@@ -19,6 +19,7 @@ from yuki.cognition.context.snapshot import ContextProjector, ContextSnapshot
 from yuki.cognition.context.store import ThreadTurnStore
 from yuki.cognition.context.working import WorkingContext
 from yuki.cognition.l2.bridge import CloudBridge
+from yuki.cognition.l2.chat import ChatReply
 from yuki.cognition.l2.client import CloudClient, CloudError
 from yuki.config import Config
 from yuki.functions.registry import FunctionRegistry
@@ -209,9 +210,11 @@ def test_partial_chat_stream_marks_turn_failed_without_fallback(tmp_path, local)
         local_composer=Composer(),
     )
     try:
-        with pytest.raises(RuntimeError, match="文本回复生成中断"):
+        with pytest.raises(RuntimeError, match="文本回复生成中断") as error:
             hub.handle_chat_request({"text": "继续", "request_id": "chat-2"})
 
+        if not local:
+            assert "云端请求超时" in str(error.value)
         [turn] = list(context.items())
         assert turn["role"] == "user"
         assert turn["response_state"] == "failed"
@@ -291,7 +294,7 @@ def test_ordinary_reply_can_recover_a_cited_turn_from_an_older_segment(tmp_path)
                 prompt = messages[-1]["content"]
                 assert f"Turn {source}" in prompt
                 assert "部署目录里的配置缺失" in prompt
-                return {"choices": [{"message": {"content": "之前的原因是配置缺失。"}}]}
+                return ChatReply("之前的原因是配置缺失。")
 
         hub = DecisionHub(
             FakeBus(), bridge=CloudBridge(Cloud()), context=context,
@@ -315,7 +318,7 @@ def test_desktop_analysis_runs_through_bridge_and_persists_text_reply(tmp_path):
             assert max_tokens > 0
             assert "Build failed because the config file is missing" in messages[-1]["content"]
             calls.append(timeout_s)
-            return {"choices": [{"message": {"content": "先检查配置文件路径。"}}]}
+            return ChatReply("先检查配置文件路径。")
 
     registry = FunctionRegistry()
 
@@ -396,7 +399,7 @@ def test_checkpointed_desktop_analysis_resumes_and_persists_one_reply(tmp_path):
             if self.failing:
                 raise CloudError("simulated disconnect before synthesis completed")
             assert "required settings file" in messages[-1]["content"]
-            return {"choices": [{"message": {"content": "检查设置文件。"}}]}
+            return ChatReply("检查设置文件。")
 
     checkpoint_path = str(tmp_path / "desktop.db")
     history_path = tmp_path / "thread.db"
@@ -1118,3 +1121,96 @@ def test_cloud_failure_returns_notice(tmp_path):
     hub.on_user_utterance(Topics.USER_UTTERANCE, {"text": "讲个笑话"})
     assert _reply_text(bus) == L2_UNAVAILABLE_NOTICE
     memory.close()
+
+
+def test_chat_cloud_error_is_actionable_and_redacted(tmp_path):
+    from urllib.error import HTTPError
+
+    memory = MemoryManager(MemoryStore(tmp_path / "m.db"))
+    try:
+        error = CloudError("private response")
+        error.__cause__ = HTTPError("private url", 401, "private key", {}, None)
+        hub = DecisionHub(FakeBus(), memory=memory, local_enabled=False,
+                          bridge=FakeBridge(error=error))
+        reply = hub.handle_chat_request({"text": "你好"})["text"]
+        assert "401" in reply and "密钥" in reply
+        assert "private" not in reply
+    finally:
+        memory.close()
+
+
+@pytest.mark.parametrize("status, expected", [(402, "余额"), (429, "配额"), (503, "服务异常")])
+def test_cloud_stream_status_before_first_token(status, expected):
+    from urllib.error import HTTPError
+
+    def stream_post(*args):
+        raise HTTPError("private url", status, "private key", {}, None)
+
+    client = CloudClient("https://example.com", "test", stream_post=stream_post)
+    hub = DecisionHub(FakeBus(), bridge=CloudBridge(client), local_enabled=False)
+    reply = hub.handle_chat_request({"text": "你好", "request_id": "chat-1"})["text"]
+    assert str(status) in reply and expected in reply
+    assert "private" not in reply
+
+
+@pytest.mark.parametrize("voice", [True, False])
+@pytest.mark.parametrize("question", ["你看得到我的桌面吗？", "Uki,我现在的桌面显示的是什么？"])
+def test_ordinary_screen_request_uses_live_evidence_even_when_routed_local(voice, question):
+    pytest.importorskip("langgraph")
+    bus, registry, calls = FakeBus(), FunctionRegistry(), []
+
+    @registry.tool("text.extract", description="test")
+    def read(_):
+        calls.append("screen")
+        return {"text": "正在显示文件管理器中的下载目录，当前选中了春游照片这个文件夹。"}
+
+    @registry.tool("memory.query", description="test")
+    def query(_):
+        pytest.fail("a question about the live screen does not need personal memories")
+
+    class Cloud:
+        def chat(self, messages, **kwargs):
+            assert "春游照片" in messages[-1]["content"]
+            calls.append("answer")
+            return ChatReply("你打开了下载目录，选中了春游照片。")
+
+    composer = FakeComposer()
+    hub = DecisionHub(
+        bus, bridge=CloudBridge(Cloud(), registry), local_enabled=True,
+        local_router=FakeRouter(RouterDecision(GateRoute.LOCAL, 1.0)), local_composer=composer,
+    )
+    if voice:
+        hub.on_user_utterance(Topics.USER_UTTERANCE, {"text": question, "ts": time.time()})
+        answer = _reply_text(bus)
+    else:
+        answer = hub.handle_chat_request({"text": question, "request_id": "chat"})["text"]
+    assert calls == ["screen", "answer"]
+    assert "春游照片" in answer
+    assert not composer.calls
+
+
+@pytest.mark.parametrize("text", [
+    "别看我的屏幕", "我看到桌面上有个文件", "教我怎么识别桌面的文字",
+    "我想换桌面壁纸", "我在看屏幕，等会再说", "桌面是什么？", "帮我看看桌面客户端的代码", "你听得到吗？",
+])
+def test_screen_mentions_do_not_force_desktop_mode(text):
+    from yuki.cognition.desktop_intent import requests_screen
+
+    assert not requests_screen(text)
+
+
+def test_live_screen_failure_reports_only_verified_window_without_cloud():
+    pytest.importorskip("langgraph")
+    registry = FunctionRegistry()
+
+    @registry.tool("text.extract", description="test")
+    def read(_):
+        return {"text": "", "degraded": True, "reason": "ocr_timeout"}
+
+    @registry.tool("window.info", description="test")
+    def window(_):
+        return {"title": "编辑器"}
+
+    hub = DecisionHub(FakeBus(), bridge=CloudBridge(object(), registry), local_enabled=False)
+    answer = hub.handle_chat_request({"text": "帮我识别一下桌面"})["text"]
+    assert "编辑器" in answer and "还没读到" in answer

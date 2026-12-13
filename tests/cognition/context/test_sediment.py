@@ -8,6 +8,7 @@ from yuki.cognition.context.sediment import (
     normalize_canonical_key,
     validate_candidates,
 )
+from yuki.cognition.l2.chat import ChatReply
 
 
 def _turn(turn_id: int, content: str, *, role: str = "user") -> dict:
@@ -160,7 +161,7 @@ def test_sedimenter_parses_strict_candidate_array_and_wraps_history():
                 },
                 ensure_ascii=False,
             )
-            return {"choices": [{"message": {"content": content}}]}
+            return ChatReply(text=content)
 
     sedimenter = Sedimenter(Client(), timeout_s=4.0)
     candidates = sedimenter.consolidate([_turn(3, "我喜欢喝茶")], [])

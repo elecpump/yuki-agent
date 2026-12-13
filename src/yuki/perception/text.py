@@ -5,7 +5,10 @@ import io
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError
+from concurrent.futures.process import BrokenProcessPool
+from functools import cache
+from statistics import fmean
 from typing import Protocol
 
 from yuki.config import TextConfig
@@ -200,6 +203,7 @@ class UiaTextProvider:
 
 class OcrTextProvider:
     name = "ocr"
+    _load_retry_s = 30.0
 
     def __init__(
         self,
@@ -213,73 +217,182 @@ class OcrTextProvider:
         self._timeout_s = timeout_ms / 1000.0
         self._max_chars = max_chars
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yuki-ocr")
+        self._lock = threading.Lock()
+        self._job: Future[tuple[str, float] | None] | None = None
+        self._job_frame: tuple[object, object, object] | None = None
+        self._retry_load_at = 0.0
         self._ocr = None
         self._available = None
 
     def extract(self, payload: dict, frame: dict | None = None) -> dict | None:
-        frame = frame or self._frame_for_payload(payload)
+        frame = frame or self._frame_store.latest()
         if not frame or not frame.get("png"):
             return None
+        frame_ts = frame.get("ts")
         capture = {
-            **payload, "hwnd": frame.get("hwnd"),
-            "frame_id": frame.get("frame_id"), "frame_ts": frame.get("ts"),
+            **payload,
+            "hwnd": frame.get("hwnd"),
+            "frame_id": frame.get("frame_id"),
+            "frame_ts": frame_ts,
+            "ts": frame_ts,
         }
-        if payload.get("hwnd") != capture["hwnd"]:
+        if _int_or_none(payload.get("hwnd")) != _int_or_none(capture["hwnd"]):
             capture.pop("title", None)
             capture.pop("url", None)
-        future = self._executor.submit(self._recognize, frame["png"])
+        future, reason = self._recognition_job(frame)
+        if future is not None:
+            try:
+                result = future.result(timeout=self._timeout_s)
+            except TimeoutError:
+                reason = "ocr_timeout"
+            else:
+                if result is not None:
+                    text, confidence = result
+                    if not text:
+                        return None
+                    return _evidence(
+                        source=self.name,
+                        text=text,
+                        payload=capture,
+                        confidence=confidence,
+                        max_chars=self._max_chars,
+                    )
+                reason = "ocr_unavailable"
+        return _evidence(
+            source=self.name,
+            payload=capture,
+            degraded=True,
+            reason=reason,
+            max_chars=self._max_chars,
+        )
+
+    def _recognition_job(
+        self, frame: dict
+    ) -> tuple[Future[tuple[str, float] | None] | None, str]:
+        frame_key = (frame.get("frame_id"), frame.get("ts"), frame.get("hwnd"))
+        with self._lock:
+            if time.monotonic() < self._retry_load_at:
+                return None, "ocr_unavailable"
+            if self._job is not None:
+                same_frame = frame_key[0] is not None and frame_key == self._job_frame
+                if not self._job.done():
+                    return (self._job, "") if same_frame else (None, "ocr_busy")
+                if same_frame and self._job.result() is not None:
+                    return self._job, ""
+            self._job = self._executor.submit(self._run_recognition, frame["png"])
+            self._job_frame = frame_key
+            return self._job, ""
+
+    def _run_recognition(self, png: str | bytes) -> tuple[str, float] | None:
         try:
-            text = future.result(timeout=self._timeout_s)
-        except TimeoutError:
-            future.cancel()
-            return _evidence(
-                source=self.name,
-                payload=capture,
-                degraded=True,
-                reason="ocr_timeout",
-                max_chars=self._max_chars,
-            )
+            result = self._recognize(png)
         except Exception:
             self._available = False
             logger.debug("ocr text extraction failed", exc_info=True)
             return None
-        if not text:
-            return None
-        return _evidence(
-            source=self.name,
-            text=text,
-            payload=capture,
-            confidence=0.55,
-            max_chars=self._max_chars,
-        )
+        self._available = True
+        return result
 
-    def _frame_for_payload(self, payload: dict) -> dict:
-        return self._frame_store.latest()
-
-    def _recognize(self, png_b64: str) -> str:
-        if self._ocr is None:
-            from paddleocr import PaddleOCR
-
-            try:
-                self._ocr = PaddleOCR(use_angle_cls=True, lang="ch", show_log=False)
-            except TypeError:
-                self._ocr = PaddleOCR(lang="ch")
-            self._available = True
-        raw = png_b64 if isinstance(png_b64, bytes) else base64.b64decode(png_b64)
+    def _recognize(self, png: str | bytes) -> tuple[str, float]:
         import numpy as np
         from PIL import Image
 
-        image = np.array(Image.open(io.BytesIO(raw)).convert("RGB"))
-        result = self._ocr.ocr(image, cls=True)
-        lines = []
-        for page in result or []:
-            for item in page or []:
-                if len(item) >= 2 and item[1]:
-                    lines.append(str(item[1][0]))
-        return "\n".join(lines)
+        raw = png if isinstance(png, bytes) else base64.b64decode(png)
+        with Image.open(io.BytesIO(raw)) as decoded:
+            # PaddleOCR receives BGR arrays, as produced by OpenCV image loading.
+            image = np.asarray(decoded.convert("RGB"))[:, :, ::-1].copy()
+        if self._ocr is None:
+            try:
+                self._ocr = self._load_model()
+            except Exception:
+                with self._lock:
+                    self._retry_load_at = time.monotonic() + self._load_retry_s
+                raise
+        predict = getattr(self._ocr, "predict", None)
+        if callable(predict):
+            matches = (
+                match
+                for page in predict(image)
+                for match in zip(page["rec_texts"], page["rec_scores"])
+            )
+        else:
+            matches = (
+                item[1]
+                for page in self._ocr.ocr(image, cls=False) or ()
+                for item in page or ()
+            )
+        lines = [(text.strip(), float(score)) for text, score in matches if text.strip()]
+        if not lines:
+            return "", 0.0
+        return "\n".join(text for text, _ in lines), fmean(score for _, score in lines)
+
+    @staticmethod
+    def _load_model():
+        from paddleocr import PaddleOCR
+
+        if callable(getattr(PaddleOCR, "predict", None)):
+            return PaddleOCR(
+                device="cpu",
+                # Paddle static inference on Windows can fail with the oneDNN kernels.
+                enable_mkldnn=False,
+                cpu_threads=2,
+                text_detection_model_name="PP-OCRv5_mobile_det",
+                text_recognition_model_name="PP-OCRv5_mobile_rec",
+                text_det_limit_side_len=1280,
+                text_det_limit_type="max",
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+            )
+        return PaddleOCR(use_gpu=False, use_angle_cls=False, lang="ch", show_log=False)
 
     def health(self) -> dict:
         return {"ok": self._available is not False, "source": self.name}
+
+
+@cache
+def _worker_ocr() -> OcrTextProvider:
+    # Construct once in the child. Only PNG bytes and recognition results cross
+    # the process boundary, never the frame store or the native model.
+    return OcrTextProvider(FrameStore())
+
+
+def _recognize_in_worker(png: str | bytes) -> tuple[str, float] | None:
+    provider = _worker_ocr()
+    if time.monotonic() < provider._retry_load_at:
+        return None
+    return provider._run_recognition(png)
+
+
+class ProcessOcrTextProvider(OcrTextProvider):
+    """Keep Paddle's GIL-holding calls out of the audio and gateway process."""
+
+    def __init__(self, frame_store: FrameStore, *, timeout_ms: int, max_chars: int) -> None:
+        super().__init__(frame_store, timeout_ms=timeout_ms, max_chars=max_chars)
+        self._closed = False
+        self._pool = ProcessPoolExecutor(max_workers=1)
+
+    def _recognize(self, png: str | bytes) -> tuple[str, float]:
+        # The existing single-flight executor bounds caller latency and prevents
+        # queueing new frames while a previous inference is still running.
+        try:
+            result = self._pool.submit(_recognize_in_worker, png).result()
+        except BrokenProcessPool:
+            with self._lock:
+                if not self._closed:
+                    self._pool.shutdown(wait=False, cancel_futures=True)
+                    self._pool = ProcessPoolExecutor(max_workers=1)
+                    self._retry_load_at = time.monotonic() + self._load_retry_s
+            raise
+        if result is None:
+            raise RuntimeError("OCR worker unavailable")
+        return result
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._pool.shutdown(wait=False, cancel_futures=True)
 
 
 class TextExtractorChain:
@@ -340,6 +453,13 @@ class TextExtractorChain:
         payload: dict,
         frame: dict | None,
     ) -> tuple[dict | None, bool]:
+        if isinstance(provider, OcrTextProvider):
+            # OCR already bounds its wait and runs in a dedicated executor.
+            result = provider.extract(payload, frame)
+            timed_out = bool(result and result.get("reason") == "ocr_timeout")
+            if timed_out:
+                self._record_timeout(provider.name)
+            return result, timed_out
         timeout_s = getattr(provider, "timeout_ms", None)
         timeout_s = (
             float(timeout_s) / 1000.0
@@ -351,11 +471,21 @@ class TextExtractorChain:
             return future.result(timeout=timeout_s), False
         except TimeoutError:
             future.cancel()
-            self._provider_timeouts[provider.name] = (
-                self._provider_timeouts.get(provider.name, 0) + 1
-            )
-            logger.warning("text provider timed out", provider=provider.name)
+            self._record_timeout(provider.name)
             return None, True
+        except Exception:
+            logger.debug("text provider failed", provider=provider.name, exc_info=True)
+            return None, False
+
+    def close(self) -> None:
+        self._provider_executor.shutdown(wait=False, cancel_futures=True)
+        for provider in self._providers:
+            if isinstance(provider, ProcessOcrTextProvider):
+                provider.close()
+
+    def _record_timeout(self, provider: str) -> None:
+        self._provider_timeouts[provider] = self._provider_timeouts.get(provider, 0) + 1
+        logger.warning("text provider timed out", provider=provider)
 
     def health(self) -> dict:
         return {
@@ -380,7 +510,7 @@ def build_text_services(
         providers.append(UiaTextProvider(max_chars=config.max_chars))
     if config.ocr_enabled:
         providers.append(
-            OcrTextProvider(
+            ProcessOcrTextProvider(
                 frame_store,
                 timeout_ms=config.ocr_timeout_ms,
                 max_chars=config.max_chars,

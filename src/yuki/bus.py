@@ -515,9 +515,18 @@ class BusNode(_Base):
         *,
         lane: str = "work",
     ) -> None:
-        if lane not in self._responder_queues:
-            raise ValueError(f"unknown responder lane: {lane}")
         with self._services_lock:
+            if lane == "embedding" and lane not in self._responder_queues:
+                # One consumer owns the embedding pipe. Only the model node needs it.
+                self._responder_queues[lane] = queue.Queue(
+                    maxsize=min(16, self._responder_queues["work"].maxsize)
+                )
+                self._spawn(
+                    lambda: self._responder_worker(lane),
+                    name="yuki-bus-responder:embedding",
+                )
+            if lane not in self._responder_queues:
+                raise ValueError(f"unknown responder lane: {lane}")
             self._services[service] = (handler, lane)
         if not self._enqueue_dealer(self._register_frames(service)):
             logger.warning(

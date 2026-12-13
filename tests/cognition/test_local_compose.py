@@ -108,3 +108,67 @@ def test_local_request_budgets_system_and_output_before_unrelated_history():
     assert "本次问题" in content
     assert all(f"最近一轮{index}" in content for index in range(4))
     assert "旧历史记录" not in content
+
+
+def test_local_request_reserves_full_utterance_before_optional_dialogue_style():
+    model = FakeModel()
+    system_prompt = "保留原来的人格设定。"
+    dialogue_style = "用一句自然的口语接话，用户专注时保持安静。" * 8
+    composer = LocalComposer(
+        model,
+        system_prompt=system_prompt,
+        dialogue_style=dialogue_style,
+        view_builder=LocalViewBuilder(max_tokens=250),
+        reply_max_tokens=64,
+    )
+
+    assert composer.generate("在吗？") == "本地回答"
+    short_messages, _ = model.messages[-1]
+    assert dialogue_style in short_messages[0]["content"]
+
+    utterance = "这次我想讲讲今天发生的事，从中午说起。" * 6
+    assert composer.generate(utterance) == "本地回答"
+    long_messages, _ = model.messages[-1]
+    assert long_messages[0]["content"] == system_prompt
+    assert utterance in long_messages[1]["content"]
+    assert RequestBudget(250, 64).fits(long_messages)
+
+
+def test_companion_keeps_roles_and_omits_prior_canned_mic_check():
+    model = FakeModel()
+    composer = LocalComposer(model, dialogue_style="自然接话")
+    snapshot = ContextSnapshot(recent_turns=(
+        {"kind": "agent", "content": "想聊点什么？"},
+        {"kind": "user", "content": "试音"},
+    ))
+    composer.generate("喂喂，听得到吗？", snapshot)
+    check = model.messages[-1][0]
+    assert len(check) == 2
+    assert check[-1]["content"] == "喂喂，听得到吗？"
+    assert "想聊点什么" not in str(check)
+    composer.generate("刚刚说什么了", snapshot)
+    messages = model.messages[-1][0]
+    assert messages[1:] == [
+        {"role": "user", "content": "试音"},
+        {"role": "assistant", "content": "想聊点什么？"},
+        {"role": "user", "content": "刚刚说什么了"},
+    ]
+
+
+def test_companion_drops_only_generic_trailing_invitation_across_chunks():
+    class Model:
+        def generate_stream(self, *args, **kwargs):
+            yield "你改了三遍。"
+            yield "想聊"
+            yield "点什么吗？"
+
+        def generate(self, *args, **kwargs):
+            return "我听到了。有什么想聊的吗？"
+
+    composer = LocalComposer(Model(), dialogue_style="自然接话")
+    chunks = composer.generate_stream("今天好累")
+    assert next(chunks) == "你改了三遍。"
+    assert list(chunks) == []
+    assert composer.generate("你好") == "我听到了。"
+    composer._model.generate = lambda *a, **kw: "我听到了。想聊点什么具体的改动？"
+    assert composer.generate("你好") == "我听到了。想聊点什么具体的改动？"

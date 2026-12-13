@@ -76,3 +76,33 @@ def test_paused_subscriptions_apply_after_resume():
     assert hits == [{"n": 2}]
     hub.close()
     node.close()
+
+def test_embedding_responder_is_independent_of_busy_work_lane():
+    from concurrent.futures import ThreadPoolExecutor
+
+    hub = BusHub(base_port=6016)
+    node = BusNode(base_port=6016, work_workers=1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def busy(payload):
+        started.set()
+        release.wait(4)
+        return {}
+
+    try:
+        node.respond("busy", busy)
+        node.respond("model/embed", lambda payload: {"ok": True}, lane="embedding")
+        _wait_sub()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            blocked = pool.submit(node.request, "busy", {}, timeout_ms=5000)
+            try:
+                assert started.wait(2)
+                assert node.request("model/embed", {}, timeout_ms=1000) == {"ok": True}
+                assert not blocked.done()
+            finally:
+                release.set()
+            blocked.result()
+    finally:
+        node.close()
+        hub.close()

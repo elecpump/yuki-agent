@@ -26,15 +26,15 @@ export function ConnectionStatus() {
   } else if ((statusWsState !== "open" || statusStale) && restReachable === true) {
     display = { className: "stale", label: "状态流异常" };
   } else if (statusWsState === "open" && chatWsState === "open" && restReachable === true) {
-    display = { className: "ok", label: "服务正常" };
+    display = { className: "ok", label: "已连接" };
   } else {
     display = { className: "stale", label: "正在连接" };
   }
 
   return (
-    <div className="connection-line">
-      <span><i className={`status-dot ${display.className}`} />{display.label}</span>
-      <span>REST {restReachable === true ? "✓" : restReachable === false ? "×" : "…"}</span>
+    <div className="connection-line" role="status">
+      <i className={`status-dot ${display.className}`} aria-hidden="true" />
+      {display.label}
     </div>
   );
 }

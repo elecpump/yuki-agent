@@ -11,8 +11,9 @@ class ReplyPayload(TypedDict):
     text: str
     ts: float
     emotion: NotRequired[str]
-    kind: NotRequired[Literal["transition", "final", "cancel"]]
+    kind: NotRequired[Literal["transition", "segment", "final", "cancel"]]
     reply_id: NotRequired[str]
+    stream_tail: NotRequired[str]
 
 
 class FocusChangedPayload(TypedDict):

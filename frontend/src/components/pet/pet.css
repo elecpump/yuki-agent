@@ -1,0 +1,60 @@
+html.pet-mode { background: transparent; }
+.pet {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  display: grid;
+  justify-items: end;
+  color: #382e53;
+  font-size: 14px;
+  user-select: none;
+}
+.pet-body { width: 178px; height: 192px; text-align: center; }
+.pet-art { cursor: grab; height: 150px; }
+.pet-art svg { height: 100%; filter: drop-shadow(0 3px 3px #17093238); }
+.pet button { cursor: pointer; border: none; background: transparent; color: inherit; }
+.pet button:hover { color: #7146d6; }
+.pet nav, .pet-card {
+  background: #faf8ff;
+  border: 1px solid #d8cef6;
+  box-shadow: 0 3px 8px #1d133a36;
+}
+.pet nav { display: inline-flex; border-radius: 22px; padding: 4px 7px; font-weight: 600; }
+.pet nav button + button { border-left: 1px solid #ded6fa; font-size: 17px; padding-inline: 10px 5px; }
+.pet i { display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: #eba148; }
+.pet i.online { background: #29bc93; }
+.pet-card { margin: 8px; width: 304px; border-radius: 22px; padding: 14px; }
+.pet-card [role=log] {
+  height: 76px;
+  line-height: 1.7;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.pet form { display: flex; margin-top: 8px; gap: 8px; }
+.pet input { flex: 1; min-width: 0; border-radius: 12px; border: 1px solid #ded6fa; padding: 8px; font: inherit; color: inherit; }
+.pet form button { background: #6c48ce; color: white; border-radius: 12px; padding: 0 12px; }
+.pet form button:hover { background: #5332ac; color: white; }
+.pet button:disabled { opacity: .5; cursor: default; }
+@media (prefers-reduced-motion: no-preference) {
+  .fox-eye { transform-origin: 85px 72px; animation: blink 4s infinite; }
+  .fox-head { transform-origin: 85px 105px; animation: breathe 3s ease-in-out infinite; }
+  .fox-head.busy { animation: ponder 1.4s ease-in-out infinite alternate; }
+  .fox-tail { transform-origin: 108px 132px; animation: wag 2s ease-in-out infinite alternate; }
+  .pet-art:hover .fox-tail { animation-duration: .38s; }
+}
+@keyframes blink { 0%, 92%, 98%, 100% { transform: scaleY(1); } 95% { transform: scaleY(.08); } }
+@keyframes breathe { 50% { transform: translateY(3px); } }
+@keyframes ponder { to { transform: rotate(6deg); } }
+@keyframes wag { to { transform: rotate(-13deg); } }
+
+@media (prefers-reduced-motion: no-preference) {
+  .pet-art[data-gesture="nod"] .fox-head { animation: fox-nod .7s ease-in-out; }
+  .pet-art[data-gesture="celebrate"] svg { animation: fox-hop .44s ease-in-out 2; }
+  .pet-art[data-gesture="curious"] .fox-head { animation: fox-tilt 1s ease; }
+  .pet-art[data-gesture="listening"] .fox-head { animation: none; transform: rotate(-6deg); }
+  @keyframes fox-nod { 45% { transform: translateY(6px) scaleY(.93); } }
+  @keyframes fox-hop { 50% { transform: translateY(-9px); } }
+  @keyframes fox-tilt { 45%, 70% { transform: rotate(9deg); } }
+}

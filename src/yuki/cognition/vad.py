@@ -108,6 +108,8 @@ class FsmnVadBackend:
 
                 self._model = AutoModel(
                     model=self._model_id,
+                    # Small, frequent VAD calls otherwise keep CPU workers spinning.
+                    ncpu=1,
                     device=self._resolve_device(),
                     disable_update=True,
                     trust_remote_code=True,

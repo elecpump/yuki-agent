@@ -523,9 +523,21 @@ def test_example_config_cloud_points_to_deepseek():
 
 def test_vlm_defaults():
     config = Config()
-    assert config.vlm.enabled is True
+    assert config.vlm.enabled is False
     assert config.vlm.model == "Qwen/Qwen3-VL-8B-Instruct"
     assert config.vlm.cache_dir == ""
+
+
+def test_omniparser_cuda_and_warmup_can_be_configured_by_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("YUKI_OMNIPARSER_ENABLED", "true")
+    monkeypatch.setenv("YUKI_OMNIPARSER_DEVICE", "cuda")
+    monkeypatch.setenv("YUKI_OMNIPARSER_WARMUP", "true")
+
+    config = Config.load(tmp_path / "config.yaml")
+
+    assert config.omniparser.enabled is True
+    assert config.omniparser.device == "cuda"
+    assert config.omniparser.warmup is True
 
 
 def test_vlm_env_override(monkeypatch):

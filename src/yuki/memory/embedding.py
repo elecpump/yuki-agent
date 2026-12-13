@@ -323,7 +323,9 @@ class MemoryEmbeddingIndexer:
         limit = max(0, int(top_k))
         if limit == 0:
             return []
-        query_vector = normalize_vector(self.provider.embed([text])[0])
+        embed_query = getattr(self.provider, "embed_query", None)
+        vector = embed_query(text) if embed_query else self.provider.embed([text])[0]
+        query_vector = normalize_vector(vector)
         cache = self._cached_matrix(
             memory_type=memory_type,
             min_sensitivity=min_sensitivity,

@@ -25,6 +25,9 @@ class ContextSnapshot:
     long_term_memory: tuple = ()
     summary_sources: tuple[ProjectedSegmentSummary, ...] = ()
     recalled_turns: tuple = ()
+    companion_hint: str = ""
+    topic_id: int | None = None
+    companion_active: bool = False
 
 
 class ContextProjector:

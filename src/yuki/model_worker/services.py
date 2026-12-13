@@ -465,6 +465,7 @@ def register_inference_services(
     scheduler: ModelInferenceScheduler,
     *,
     oom_retry: int = 0,
+    speech_scheduler: ModelInferenceScheduler | None = None,
 ) -> TtsJobStore | None:
     def run(
         model: str,
@@ -564,12 +565,19 @@ def register_inference_services(
         return {"text": text}
 
     def embed(payload: dict) -> dict:
-        vectors = run(
-            "embedding",
-            lambda model: model.embed(list(payload.get("texts") or [])),
-            lane="background",
-            priority=10,
-        )
+        deadline = float(payload.get("deadline_monotonic_s", time.monotonic() + 15))
+        if not math.isfinite(deadline):
+            raise ValueError("invalid_inference_deadline")
+
+        def infer(model):
+            if time.monotonic() >= deadline:
+                raise InferenceDeadlineExceededError()
+            return model.embed(list(payload.get("texts") or []))
+
+        if time.monotonic() >= deadline:
+            raise InferenceDeadlineExceededError()
+        # The embedding responder is already serialized, independent of the GPU queue.
+        vectors = manager.run_inference("embedding", infer, oom_retry=oom_retry)
         return {"vectors": vectors}
 
     bus.respond("model/vlm_understand", lambda payload: vlm(payload))
@@ -580,11 +588,11 @@ def register_inference_services(
     bus.respond("model/stt_recognize", stt)
     bus.respond("model/local_generate", local_generate)
     if "embedding" in manager.names():
-        bus.respond("model/embed", embed)
+        bus.respond("model/embed", embed, lane="embedding")
 
     tts_jobs = None
     if "tts" in manager.names():
-        tts_jobs = TtsJobStore(manager, scheduler, oom_retry=oom_retry)
+        tts_jobs = TtsJobStore(manager, speech_scheduler or scheduler, oom_retry=oom_retry)
         bus.respond("model/tts_synthesize", tts_jobs.start)
         bus.respond("model/tts_next", tts_jobs.next, lane="stream")
         bus.respond("model/tts_cancel", tts_jobs.cancel, lane="control")

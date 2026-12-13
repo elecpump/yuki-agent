@@ -1,5 +1,6 @@
 import os
 import sys
+from collections.abc import Callable
 
 from yuki.bus import BusNode
 from yuki.config import Config
@@ -22,8 +23,11 @@ def build_children_cmds(yuki_extra: list[str] | None = None) -> list[tuple[str, 
     return cmds
 
 
-def main() -> None:
-    config = Config.from_env()
+def main(
+    *, config: Config | None = None, stop_requested: Callable[[], bool] | None = None
+) -> None:
+    if config is None:
+        config = Config.from_env()
     shutdown = ShutdownManager()
     shutdown.register_signal_handlers()
 
@@ -46,32 +50,36 @@ def main() -> None:
         max_msg_size=config.bus.max_msg_size,
         register_interval=config.bus.register_interval_s,
     )
-    supervisor = Supervisor(
-        build_children_cmds(extra),
-        env=env,
-        restart_base_delay=config.supervisor.restart_base_delay,
-        restart_max_delay=config.supervisor.restart_max_delay,
-        restart_window=config.supervisor.restart_window,
-        async_restarts=True,
-        restart_max_per_window=config.supervisor.restart_max_per_window,
-        startup_grace_s=config.supervisor.startup_grace_s,
-        bus_host="yuki",
-        bus_recovery_grace_s=max(
-            config.supervisor.bus_recovery_grace_s,
-            2 * config.bus.register_interval_s,
-            config.supervisor.startup_grace_s,
-        ),
-    )
     try:
-        while not shutdown.shutdown_requested:
-            try:
-                supervisor.tick(bus=bus, health_timeout_ms=config.health.timeout_ms)
-            except OSError as exc:
-                print(f"[supervisor] spawn failed: {exc}", flush=True)
-            shutdown.wait(timeout=0.5)
+        supervisor = Supervisor(
+            build_children_cmds(extra),
+            env=env,
+            restart_base_delay=config.supervisor.restart_base_delay,
+            restart_max_delay=config.supervisor.restart_max_delay,
+            restart_window=config.supervisor.restart_window,
+            async_restarts=True,
+            restart_max_per_window=config.supervisor.restart_max_per_window,
+            startup_grace_s=config.supervisor.startup_grace_s,
+            bus_host="yuki",
+            bus_recovery_grace_s=max(
+                config.supervisor.bus_recovery_grace_s,
+                2 * config.bus.register_interval_s,
+                config.supervisor.startup_grace_s,
+            ),
+        )
+        try:
+            while not shutdown.shutdown_requested:
+                if stop_requested is not None and stop_requested():
+                    break
+                try:
+                    supervisor.tick(bus=bus, health_timeout_ms=config.health.timeout_ms)
+                except OSError as exc:
+                    print(f"[supervisor] spawn failed: {exc}", flush=True)
+                shutdown.wait(timeout=0.5)
+        finally:
+            supervisor.send_break_to_children()
+            supervisor.terminate_children()
     finally:
-        supervisor.send_break_to_children()
-        supervisor.terminate_children()
         bus.close()
 
 

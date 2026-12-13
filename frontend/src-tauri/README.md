@@ -43,3 +43,18 @@ requests that fail after the user turn is persisted.
 Successful text replies additionally carry persisted user/agent turn IDs through cognition and
 the Gateway so message merging uses stable IDs instead of text matching. The frontend has no
 toggle/hotkey REST wrappers: those endpoints are consumed directly by the Rust desktop shell.
+
+## Windows 桌宠模式
+
+在仓库根目录启动后端（`python -m yuki.supervisor`），然后在另一个终端进入
+`frontend`，执行 `npm ci` 和 `npm run tauri dev`。开发版默认不启动后端。
+
+点击聊天页右上角的「桌宠」，Yuki 会出现在当前屏幕右下角。按住雪狐拖动，
+点击下方状态按钮展开对话，按 Enter 发送。点击「收起」保留草稿，点击 ↗
+返回完整聊天记录。浏览器开发模式只预览角色和聊天，窗口拖动与置顶需要 Tauri。
+
+### 一键启动和退出
+
+在项目根目录双击「启动桌宠.cmd」直接进入桌宠模式。首次使用或前端源码更新后会自动构建正式版，需要 Node.js、Rust 和 Tauri 的 Windows 编译环境。日常启动直接运行已有的正式版。请先配置好 Python 环境和 config.yaml。
+
+点击雪狐下方的 × 或双击「关闭桌宠.cmd」退出。桌宠会关闭自己拉起的后端，保留已在运行的外部网关。启动日志位于 logs/desktop.log。

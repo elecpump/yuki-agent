@@ -19,6 +19,9 @@ from yuki.cognition.brain.local import (
     LocalViewBuilder,
 )
 from yuki.cognition.brain.persona import (
+    YUKI_COMPANION_VOICE,
+    YUKI_DIALOGUE_STYLE,
+    YUKI_LOCAL_STYLE,
     generate as generate_persona,
 )
 from yuki.cognition.brain.snapshots import PersonaStore
@@ -36,12 +39,15 @@ from yuki.cognition.context.snapshot import ContextProjector
 from yuki.cognition.context.store import ThreadTurnStore
 from yuki.cognition.context.working import WorkingContext
 from yuki.cognition.l2.bridge import CloudBridge
+from yuki.cognition.l2.chat import ChatClient
 from yuki.cognition.l2.client import CloudClient
 from yuki.cognition.l2.proactive import ProactiveAgent
 from yuki.cognition.l2.view import CloudViewBuilder
 from yuki.cognition.local_model_control import LocalChatControl
 from yuki.cognition.pipeline import PerceptionPipeline, build_pipeline
 from yuki.cognition.speech_buffer import SpeechBuffer
+from yuki.cognition.voiceprint import CampPlus, Voiceprint
+from yuki.cognition.text_client import TextClient
 from yuki.cognition.vad import FsmnVadBackend
 from yuki.config import Config
 from yuki.functions.memory_tools import register_memory_functions
@@ -63,11 +69,13 @@ from yuki.memory.service import register_memory_services
 from yuki.memory.store import MemoryStore
 from yuki.model_cache import ModelCacheManager
 from yuki.model_client import LocalChatModelClient, RemoteModelRegistry
+from yuki.perception.screen_elements import ScreenElements
 from yuki.runtime_bus import RuntimeBusProtocol
 from yuki.topics import Topics
 
 logger = get_logger("yuki.cognition.assembly")
 
+COGNITION_VOICEPRINT_SERVICE = "cognition.voiceprint"
 COGNITION_VOICE_START_SERVICE = "cognition.voice.start"
 COGNITION_VOICE_CANCEL_SERVICE = "cognition.voice.cancel"
 COGNITION_VOICE_STATUS_SERVICE = "cognition.voice.status"
@@ -138,7 +146,8 @@ class CognitionRuntime:
             return status
         if status["active"]:
             return self.handle_voice_cancel(payload)
-        return self.handle_voice_start(payload)
+        self.pipeline.on_awake(Topics.AWAKE, {"source": "hotkey"})
+        return self.voice_status()
 
     def handle_history_turns(self, payload: dict) -> dict:
         return self.hub.history_turns(int((payload or {}).get("limit", 50)))
@@ -180,28 +189,46 @@ class CognitionAssembler:
         self.cache_manager = cache_manager
         self.local_chat_model = local_chat_model
         self.embedding_provider = embedding_provider
+        self._companion_voice_enabled = (
+            config.persona.companion_voice_enabled and config.persona_name.casefold() == "yuki"
+        )
 
     def assemble(self) -> CognitionRuntime:
         cache_manager = self.cache_manager or ModelCacheManager(max_entries=256)
         if self.pipeline is None:
             speech_buffer = self.speech_buffer or self._build_speech_buffer()
+            vlm_config = self.config.vlm
+            omniparser_config = self.config.omniparser
             pipeline = build_pipeline(
                 self.bus,
                 vlm=self.vlm,
                 stt=self.stt,
                 frame_client=self.frame_client,
                 speech_buffer=speech_buffer,
+                voiceprint=Voiceprint(
+                    Path("data/voiceprint/profile.json"),
+                    CampPlus(Path(self.config.tts.cosyvoice_model_dir) / "campplus.onnx"),
+                ) if self.config.stt.enabled else None,
+                text_client=TextClient(self.bus, config=self.config.text),
                 text_summary_chars=self.config.text.summary_chars,
                 text_key_point_chars=self.config.text.key_point_chars,
-                deep_interval_s=self.config.vlm.deep_interval_s,
-                user_bypass_rate_limit=self.config.vlm.user_bypass_rate_limit,
+                deep_interval_s=vlm_config.deep_interval_s,
+                user_bypass_rate_limit=vlm_config.user_bypass_rate_limit,
+                vlm_enabled=vlm_config.enabled,
+                background_vlm_enabled=vlm_config.background_enabled,
+                screen_element_extractor=(
+                    ScreenElements(omniparser_config).extract if omniparser_config.enabled else None
+                ),
+                respond_to_verified_speech=self.config.stt.respond_to_verified_speech,
+                continuous_listening=(
+                    self.config.stt.enabled and self.config.stt.continuous_listening
+                ),
                 listen_timeout_s=self.config.wake_word.listen_timeout_s,
                 listen_window_s=self.config.wake_word.listen_window_s,
                 pre_roll_s=self.config.wake_word.pre_roll_s,
             )
         else:
             pipeline = self.pipeline
-        pipeline.warmup_vlm()
         if self.config.stt.warmup and hasattr(pipeline, "warmup_stt"):
             pipeline.warmup_stt()
 
@@ -247,6 +274,7 @@ class CognitionAssembler:
         proactive_agent = (
             ProactiveAgent(
                 cloud_client,
+                dialogue_style=YUKI_COMPANION_VOICE if self._companion_voice_enabled else "",
                 timeout_s=self.config.brain.proactive_timeout_s,
                 max_chars=self.config.brain.proactive_max_chars,
                 view_builder=CloudViewBuilder(
@@ -397,6 +425,7 @@ class CognitionAssembler:
         )
         self.bus.respond(COGNITION_AWAKE_SERVICE, runtime.handle_awake_request)
         self.bus.respond(COGNITION_CHAT_SERVICE, runtime.handle_chat_request)
+        self.bus.respond(COGNITION_VOICEPRINT_SERVICE, lambda data: pipeline.voiceprint_control(data))
         self.bus.respond(COGNITION_VOICE_START_SERVICE, runtime.handle_voice_start)
         self.bus.respond(COGNITION_VOICE_CANCEL_SERVICE, runtime.handle_voice_cancel)
         self.bus.respond(COGNITION_VOICE_STATUS_SERVICE, runtime.handle_voice_status)
@@ -490,13 +519,14 @@ class CognitionAssembler:
                 logger.warning("vad startup warmup failed", exc_info=True)
         return SpeechBuffer(
             vad=vad,
+            gate_silence=stt_cfg.enabled and stt_cfg.continuous_listening,
             vad_interval_ms=vad_cfg.vad_interval_ms,
             end_silence_ms=vad_cfg.end_silence_ms,
             max_utterance_s=vad_cfg.max_utterance_s,
             partial_interval_ms=stt_cfg.partial_interval_ms,
         )
 
-    def _build_cloud_client(self) -> CloudClient | None:
+    def _build_cloud_client(self) -> ChatClient | None:
         if not self.config.cloud.enabled:
             return None
         api_key = os.environ.get(self.config.cloud.api_key_env)
@@ -514,7 +544,7 @@ class CognitionAssembler:
         self,
         registry: FunctionRegistry,
         *,
-        client: CloudClient | None = None,
+        client: ChatClient | None = None,
     ) -> CloudBridge | None:
         client = client or self._build_cloud_client()
         if client is None:
@@ -534,6 +564,7 @@ class CognitionAssembler:
             text_backend=self.config.agent_loop.text_backend,
             desktop_checkpoint_path=self.config.agent_loop.desktop_checkpoint_path,
             loop_kw={
+                "dialogue_style": YUKI_DIALOGUE_STYLE if self._companion_voice_enabled else "",
                 "max_duration_s": self.config.agent_loop.max_duration_s,
                 "tool_result_max_chars": self.config.agent_loop.tool_result_max_chars,
                 "compact_threshold_tokens": self.config.agent_loop.compact_threshold_tokens,
@@ -562,6 +593,7 @@ class CognitionAssembler:
         composer = LocalComposer(
             model,
             persona_name=self.config.persona_name,
+            dialogue_style=YUKI_LOCAL_STYLE if self._companion_voice_enabled else "",
             view_builder=LocalViewBuilder(
                 max_tokens=local_cfg.local_prompt_max_tokens,
                 verbatim_turns=self.config.thread.verbatim_turns,
@@ -590,7 +622,9 @@ class CognitionAssembler:
         registry: FunctionRegistry,
         pipeline: PerceptionPipeline,
     ) -> None:
-        register_perception_tools(registry, pipeline)
+        register_perception_tools(
+            registry, pipeline, screen_elements_enabled=self.config.omniparser.enabled,
+        )
 
     def _build_persona_refresh(
         self,

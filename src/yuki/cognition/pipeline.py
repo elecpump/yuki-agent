@@ -4,6 +4,7 @@ import io
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from hashlib import sha256
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from PIL import Image
 
 from yuki.cognition.asr_session import AsrSession
+from yuki.cognition.voiceprint import Voiceprint
 from yuki.cognition.frame_client import FrameClient
 from yuki.cognition.situation import (
     build_situation_update,
@@ -39,13 +41,13 @@ def decode_png_b64(png_b64: str | bytes) -> Image.Image | None:
         return None
 
 
-class _LatestJobWorker:
-    """Runs slow perception work outside bus handler threads, keeping only the latest pending job."""
+class _PerceptionWorker:
+    """Bounded FIFO. Previews keep only the latest job, completed utterances queue in order."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, capacity: int = 1) -> None:
         self._name = name
         self._condition = threading.Condition()
-        self._pending: tuple[Callable[..., None], tuple[Any, ...], dict[str, Any]] | None = None
+        self._pending: deque[tuple[Callable[..., None], tuple, dict]] = deque(maxlen=capacity)
         self._closed = False
         self._thread: threading.Thread | None = None
 
@@ -53,7 +55,9 @@ class _LatestJobWorker:
         with self._condition:
             if self._closed:
                 return
-            self._pending = (fn, args, kwargs)
+            if len(self._pending) == self._pending.maxlen and len(self._pending) > 1:
+                logger.warning("perception queue full, dropping oldest job", worker=self._name)
+            self._pending.append((fn, args, kwargs))
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, daemon=True, name=self._name)
                 self._thread.start()
@@ -62,12 +66,11 @@ class _LatestJobWorker:
     def _run(self) -> None:
         while True:
             with self._condition:
-                while self._pending is None and not self._closed:
+                while not self._pending and not self._closed:
                     self._condition.wait()
-                if self._pending is None and self._closed:
+                if self._closed:
                     return
-                job = self._pending
-                self._pending = None
+                job = self._pending.popleft()
             fn, args, kwargs = job
             try:
                 fn(*args, **kwargs)
@@ -77,7 +80,7 @@ class _LatestJobWorker:
     def close(self) -> None:
         with self._condition:
             self._closed = True
-            self._pending = None
+            self._pending.clear()
             self._condition.notify()
             thread = self._thread
         if thread is not None and thread.is_alive():
@@ -121,6 +124,8 @@ class PerceptionPipeline:
         text_key_point_chars: int = 160,
         deep_interval_s: float = 300.0,
         user_bypass_rate_limit: bool = True,
+        voiceprint: Voiceprint | None = None,
+        continuous_listening: bool = False,
         listen_timeout_s: float = 10.0,
         listen_window_s: float = 5.0,
         pre_roll_s: float = 1.2,
@@ -129,11 +134,23 @@ class PerceptionPipeline:
         clock: Callable[[], float] = time.monotonic,
         start_deep_timer: bool = True,
         start_asr_watchdog: bool = True,
+        *,
+        respond_to_verified_speech: bool = False,
+        vlm_enabled: bool = True,
+        background_vlm_enabled: bool = False,
+        screen_element_extractor: Callable[[dict], dict] | None = None,
     ) -> None:
         self._vlm = vlm
+        self._vlm_enabled = vlm_enabled
         self._stt = stt
+        self._voiceprint = voiceprint
+        self._respond_to_verified_speech = respond_to_verified_speech
+        self._last_voice_result: dict | None = None
+        self._resume_voice = False
+        self._manual_until = 0.0
         self._frame_client = frame_client
         self._text_client = text_client or TextClient(bus)
+        self._screen_element_extractor = screen_element_extractor
         self._bus = bus
         self._text_summary_chars = text_summary_chars
         self._text_key_point_chars = text_key_point_chars
@@ -142,11 +159,13 @@ class PerceptionPipeline:
         self._deep_interval_s = max(0.0, float(deep_interval_s))
         self._deep_limiter = DeepRateLimiter(self._deep_interval_s, clock=clock)
         self._observation_lock = threading.Lock()
+        self._foreground_hwnd: int | None = None
         self._latest_observation: dict | None = None
         self._last_understood_frame: tuple[str, int, float | None] | None = None
         self._deep_timer_stop = threading.Event()
         self._deep_timer_thread: threading.Thread | None = None
         self._asr = AsrSession(
+            continuous_listening=continuous_listening,
             listen_timeout_s=listen_timeout_s,
             listen_window_s=listen_window_s,
             pre_roll_s=pre_roll_s,
@@ -164,16 +183,21 @@ class PerceptionPipeline:
         self._asr_watchdog_thread: threading.Thread | None = None
         self._audio_sample_rate = int(audio_sample_rate)
         self._audio_frame_ms = int(audio_frame_ms)
-        self._fast_worker = _LatestJobWorker("yuki-cognition-fast_worker")
-        self._deep_worker = _LatestJobWorker("yuki-cognition-deep_worker")
-        self._stt_worker = _LatestJobWorker("yuki-cognition-stt")
-        self._stt_preview_worker = _LatestJobWorker("yuki-cognition-stt-preview")
-        if start_deep_timer:
+        self._fast_worker = _PerceptionWorker("yuki-cognition-fast_worker")
+        self._deep_worker = (
+            _PerceptionWorker("yuki-cognition-deep_worker")
+            if vlm_enabled and background_vlm_enabled else None
+        )
+        self._stt_worker = _PerceptionWorker("yuki-cognition-stt", capacity=8)
+        self._stt_preview_worker = _PerceptionWorker("yuki-cognition-stt-preview")
+        if self._deep_worker is not None and start_deep_timer:
             self._start_deep_timer()
         if start_asr_watchdog:
             self._start_asr_watchdog()
 
     def _frame_for_payload(self, payload: dict) -> dict:
+        if payload.get("frame_id") is not None and isinstance(self._frame_client, FrameClient):
+            return self._frame_client.get_stored()
         return self._frame_client.get_latest()
 
     def _frame_matches_observation(self, payload: dict, frame: dict | None) -> bool:
@@ -194,11 +218,14 @@ class PerceptionPipeline:
 
     def _on_utterance(self, samples) -> None:
         session_id = self._asr.session_id
+        follow_up = self._asr.in_conversation()
         if not self._asr.consume_utterance(session_id):
             return
-        self._stt_worker.submit(self._recognize_utterance, samples, session_id)
+        self._stt_worker.submit(self._recognize_utterance, samples, session_id, follow_up)
 
     def _on_partial_audio(self, samples) -> None:
+        if self._voiceprint and self._voiceprint.filtering:
+            return
         ticket = self._asr.partial_ticket()
         if ticket is not None:
             self._stt_preview_worker.submit(self._recognize_partial, samples, ticket)
@@ -217,22 +244,41 @@ class PerceptionPipeline:
     def _publish_asr_partial(self, session_id: int, text: str) -> None:
         self._bus.publish(Topics.ASR_PARTIAL, {"session_id": session_id, "text": text, "ts": time.time()})
 
-    def _recognize_utterance(self, samples, session_id: int | None = None) -> None:
-        text = ""
+    def _recognize_utterance(
+        self, samples, session_id: int | None = None, follow_up: bool = False
+    ) -> None:
+        outcome = "stale_session"
         try:
-            text = self._stt.recognize(samples, sample_rate=self._audio_sample_rate)
-        except Exception:
-            logger.exception("stt recognition failed")
-        finally:
-            should_publish = bool(text) and self._asr.is_current(session_id)
+            speaker = self._check_speaker(samples, session_id) if self._voiceprint else "unverified"
+            if speaker not in {"matched", "unverified"}:
+                outcome = speaker
+                return
             try:
-                if should_publish:
-                    self._bus.publish(Topics.USER_UTTERANCE, {
-                        "text": text,
-                        "duration_s": round(len(samples) / self._audio_sample_rate, 2),
-                        "ts": time.time(),
-                    })
-            finally:
+                transcript = self._stt.recognize(samples, sample_rate=self._audio_sample_rate)
+                text = (transcript or "").strip()
+            except Exception:
+                outcome = "stt_error"
+                logger.exception("stt recognition failed")
+                return
+            if not text:
+                outcome = "empty_transcript"
+                return
+            if not self._asr.accept_transcript(
+                session_id, text, follow_up=follow_up,
+                verified_speech=self._respond_to_verified_speech and speaker == "matched",
+            ):
+                outcome = "not_addressed"
+                return
+            self._bus.publish(Topics.USER_UTTERANCE, {
+                "text": text,
+                "duration_s": round(len(samples) / self._audio_sample_rate, 2),
+                "ts": time.time(),
+            })
+            outcome = "accepted"
+        finally:
+            with self._asr_lock:
+                if self._asr.is_current(session_id):
+                    self._last_voice_result = {"reason": outcome, "ts": time.time()}
                 self._asr.finish(session_id)
 
     def _process_content_ready_fast(self, topic: str, payload: dict) -> None:
@@ -352,7 +398,7 @@ class PerceptionPipeline:
 
     def _understand_observation(self, payload: dict, frame: dict | None) -> dict | None:
         context = self._understand_observation_fast(payload, frame)
-        if context is not None and not context.get("degraded"):
+        if not self._vlm_enabled or (context is not None and not context.get("degraded")):
             return context
         deep_context = self._understand_observation_deep(payload, frame)
         return deep_context if deep_context is not None else context
@@ -404,9 +450,14 @@ class PerceptionPipeline:
         with self._observation_lock:
             self._latest_observation = payload
             self._fast_worker.submit(self._process_content_ready_fast, topic, payload)
-            self._deep_worker.submit(self._process_content_ready_deep_if_needed, topic, payload)
+            if self._deep_worker is not None:
+                self._deep_worker.submit(self._process_content_ready_deep_if_needed, topic, payload)
 
     def on_focus_changed(self, topic: str, payload: dict) -> None:
+        hwnd = self._int_or_none(payload.get("hwnd"))
+        if hwnd is not None:
+            with self._observation_lock:
+                self._foreground_hwnd = hwnd
         if payload.get("content_ready_deferred"):
             return
         self.on_content_ready(topic, payload)
@@ -428,16 +479,85 @@ class PerceptionPipeline:
             },
         )
 
+    def _check_speaker(self, samples, session_id: int | None) -> str:
+        vp = self._voiceprint
+        with self._asr_lock:
+            if not self._asr.is_current(session_id):
+                return "stale_session"
+            if not vp.filtering:
+                return "unverified"
+            if vp.mode == "idle" and self._clock() < self._manual_until:
+                self._manual_until = 0.0
+                return "unverified"
+            if vp.broken and vp.mode == "idle":
+                return "voiceprint_unavailable"
+        # Model loading and CPU inference must not block stop/cancel.
+        try:
+            vector = vp.measure(samples)
+        except Exception:
+            logger.exception("voiceprint extraction failed")
+            with self._asr_lock:
+                if self._asr.is_current(session_id):
+                    vp.score = None
+                    vp.message = "声纹提取失败，请检查 CAM++ 模型和语音依赖"
+            return "voiceprint_error"
+        with self._asr_lock:
+            if not self._asr.is_current(session_id):
+                return "stale_session"
+            if vp.accept(vector):
+                return "matched"
+            if vp.mode != "idle":
+                return "voiceprint_setup"
+            return "too_short" if vector is None else "voiceprint_mismatch"
+
+    def voiceprint_control(self, payload: dict) -> dict:
+        vp = self._voiceprint
+        if vp is None:
+            return {"error": "语音识别未启用"}
+        with self._asr_lock:
+            action = payload.get("action", "status")
+            if action == "status":
+                return vp.status()
+            if self._asr.state == "tts":
+                return {"error": "请等 Yuki 说完再操作"}
+            was_idle = vp.mode == "idle"
+            if was_idle:
+                self._resume_voice = self._asr.snapshot()["active"]
+            try:
+                vp.command(action, payload.get("level"))
+            except ValueError as exc:
+                return {"error": str(exc)}
+            except OSError:
+                return {"error": "无法写入或删除本地声纹文件"}
+            self._manual_until = 0.0
+            self._asr.restart(vp.mode != "idle" or self._resume_voice)
+            return vp.status()
+
     def on_awake(self, topic: str, payload: dict) -> None:
-        pre_roll = self._asr.begin()
-        for samples in pre_roll:
-            self._asr.add_frame(samples)
+        with self._asr_lock:
+            if self._voiceprint and self._voiceprint.mode != "idle":
+                return
+            if payload.get("source") == "hotkey" and self._asr.state != "tts":
+                self._manual_until = self._clock() + 10
+            pre_roll = self._asr.begin()
+            for samples in pre_roll:
+                self._asr.add_frame(samples)
 
     def voice_status(self) -> dict:
-        return self._asr.snapshot()
+        with self._asr_lock:
+            status = self._asr.snapshot()
+            if self._respond_to_verified_speech:
+                status["respond_to_verified_speech"] = True
+            if self._last_voice_result is not None:
+                status["last_result"] = self._last_voice_result.copy()
+            return status
 
     def cancel_voice(self) -> dict:
-        return self._asr.cancel()
+        with self._asr_lock:
+            self._manual_until = 0.0
+            if self._voiceprint:
+                self._voiceprint.stop()
+            return self._asr.cancel()
 
     def on_mic(self, topic: str, payload: dict) -> None:
         import numpy as np
@@ -457,13 +577,26 @@ class PerceptionPipeline:
         self._asr.feed(samples)
 
     def on_tts_speaking(self, topic: str, payload: dict) -> None:
-        self._asr.enter_tts()
+        with self._asr_lock:
+            self._manual_until = 0.0
+            if self._voiceprint and self._voiceprint.mode != "idle":
+                self._voiceprint.stop()
+                self._asr.restart(self._resume_voice)
+            self._asr.enter_tts()
 
     def on_tts_finished(self, topic: str, payload: dict) -> None:
         self._asr.exit_tts()
 
     def check_asr_due(self) -> bool:
-        return self._asr.check_due()
+        with self._asr_lock:
+            vp = self._voiceprint
+            if vp and vp.mode != "idle":
+                if vp.clock() >= vp.deadline:
+                    self.voiceprint_control({"action": "cancel"})
+                    vp.message = "操作超时，未保存的样本已清除"
+                    return True
+                return False
+            return self._asr.check_due()
 
     def understand_screen(self) -> dict:
         frame = self._frame_client.get_latest()
@@ -481,6 +614,25 @@ class PerceptionPipeline:
 
     def latest_frame(self) -> dict:
         return self._frame_client.get_latest()
+
+    def screen_elements(self) -> dict:
+        if self._screen_element_extractor is None:
+            return {"elements": [], "degraded": True, "reason": "omniparser_disabled"}
+
+        frame = self.latest_frame()
+        if self._frame_matches_foreground(frame):
+            result = self._screen_element_extractor(frame)
+            if self._frame_matches_foreground(frame):
+                return result
+        return {
+            "source": "omniparser", "frame_id": frame.get("frame_id"),
+            "hwnd": frame.get("hwnd"), "frame_ts": frame.get("ts"),
+            "elements": [], "degraded": True, "reason": "frame_window_mismatch",
+        }
+
+    def _frame_matches_foreground(self, frame: dict) -> bool:
+        with self._observation_lock:
+            return self._frame_matches_observation({"hwnd": self._foreground_hwnd}, frame)
 
     @property
     def frame_client(self) -> FrameClient:
@@ -512,6 +664,8 @@ class PerceptionPipeline:
     def understand_screen_deep(
         self, *, bypass_rate_limit: bool | None = None, question: str | None = None,
     ) -> dict:
+        if not self._vlm_enabled:
+            return {"topic": "", "degraded": True, "reason": "vlm_disabled"}
         frame = self._frame_client.get_latest()
         payload = {
             "reason": "user_request",
@@ -534,13 +688,14 @@ class PerceptionPipeline:
 
     def check_deep_due(self) -> None:
         with self._observation_lock:
-            if self._latest_observation is not None:
+            if self._deep_worker is not None and self._latest_observation is not None:
                 self._deep_worker.submit(
                     self._process_content_ready_deep, Topics.CONTENT_READY, self._latest_observation,
                 )
 
     def warmup_vlm(self) -> None:
-        self._vlm.warmup()
+        if self._vlm_enabled:
+            self._vlm.warmup()
 
     def warmup_stt(self) -> None:
         warmup = getattr(self._stt, "warmup", None)
@@ -555,7 +710,8 @@ class PerceptionPipeline:
         if self._deep_timer_thread is not None and self._deep_timer_thread.is_alive():
             self._deep_timer_thread.join(timeout=2.0)
         self._fast_worker.close()
-        self._deep_worker.close()
+        if self._deep_worker is not None:
+            self._deep_worker.close()
         self._asr.cancel()
         self._stt_preview_worker.close()
         self._stt_worker.close()
@@ -588,7 +744,7 @@ class PerceptionPipeline:
         self._deep_timer_thread.start()
 
     def _start_asr_watchdog(self) -> None:
-        if self._listen_timeout_s <= 0 and self._listen_window_s <= 0:
+        if not self._voiceprint and self._listen_timeout_s <= 0 and self._listen_window_s <= 0:
             return
 
         def run() -> None:
@@ -603,17 +759,33 @@ class PerceptionPipeline:
         self._asr_watchdog_thread.start()
 
 
-def build_pipeline(bus, *, vlm=None, stt=None,
-                   frame_client=None, speech_buffer=None, text_client=None,
-                   text_summary_chars: int = 500, text_key_point_chars: int = 160,
-                   deep_interval_s: float = 300.0,
-                   user_bypass_rate_limit: bool = True,
-                   listen_timeout_s: float = 10.0,
-                   listen_window_s: float = 5.0,
-                   pre_roll_s: float = 1.2) -> PerceptionPipeline:
+def build_pipeline(
+    bus,
+    *,
+    vlm=None,
+    stt=None,
+    frame_client=None,
+    speech_buffer=None,
+    text_client=None,
+    text_summary_chars: int = 500,
+    text_key_point_chars: int = 160,
+    deep_interval_s: float = 300.0,
+    user_bypass_rate_limit: bool = True,
+    voiceprint: Voiceprint | None = None,
+    continuous_listening: bool = False,
+    respond_to_verified_speech: bool = False,
+    listen_timeout_s: float = 10.0,
+    listen_window_s: float = 5.0,
+    pre_roll_s: float = 1.2,
+    vlm_enabled: bool = True,
+    background_vlm_enabled: bool = False,
+    screen_element_extractor: Callable[[dict], dict] | None = None,
+) -> PerceptionPipeline:
     pipeline = PerceptionPipeline(
         vlm=vlm or VisualUnderstander(),
         stt=stt or SpeechRecognizer(),
+        voiceprint=voiceprint,
+        respond_to_verified_speech=respond_to_verified_speech,
         frame_client=frame_client or FrameClient(bus),
         bus=bus,
         speech_buffer=speech_buffer,
@@ -622,9 +794,13 @@ def build_pipeline(bus, *, vlm=None, stt=None,
         text_key_point_chars=text_key_point_chars,
         deep_interval_s=deep_interval_s,
         user_bypass_rate_limit=user_bypass_rate_limit,
+        continuous_listening=continuous_listening,
         listen_timeout_s=listen_timeout_s,
         listen_window_s=listen_window_s,
         pre_roll_s=pre_roll_s,
+        vlm_enabled=vlm_enabled,
+        background_vlm_enabled=background_vlm_enabled,
+        screen_element_extractor=screen_element_extractor,
     )
     bus.subscribe(Topics.CONTENT_READY, pipeline.on_content_ready)
     bus.subscribe(Topics.FOCUS_CHANGED, pipeline.on_focus_changed)

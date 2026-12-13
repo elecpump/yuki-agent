@@ -181,3 +181,18 @@ def test_remote_registry_controls_only_local_chat_through_dedicated_service():
             321,
         )
     ]
+
+
+def test_memory_lookup_reserves_time_for_cloud_reply():
+    from yuki.memory.embedding import MemoryEmbeddingIndexer
+
+    bus = FakeBus({"model/embed": BusTimeoutError("busy")})
+    provider = EmbeddingClient(bus)
+    indexer = MemoryEmbeddingIndexer(None, provider)
+    with pytest.raises(BusTimeoutError):
+        indexer.search("query", top_k=1)
+    with pytest.raises(BusTimeoutError):
+        provider.embed(["index"])
+    assert [call[2] for call in bus.calls] == [1500, 15000]
+    query, index = [call[1]["deadline_monotonic_s"] for call in bus.calls]
+    assert index - query == pytest.approx(13.5, abs=0.1)

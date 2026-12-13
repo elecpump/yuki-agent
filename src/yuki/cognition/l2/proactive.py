@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from yuki.cognition.brain.persona import format_core_values, format_personality_traits
 from yuki.cognition.context.snapshot import ContextSnapshot
-from yuki.cognition.l2.client import CloudClient, CloudError
+from yuki.cognition.l2.chat import ChatClient, CloudError
 from yuki.cognition.l2.view import CloudViewBuilder
 from yuki.logger import get_logger
 
@@ -32,15 +32,17 @@ class ProactiveAgent:
 
     def __init__(
         self,
-        client: CloudClient,
+        client: ChatClient,
         *,
         system_prompt: str | None = None,
+        dialogue_style: str = "",
         view_builder: CloudViewBuilder | None = None,
         timeout_s: float = 5.0,
         max_chars: int = 200,
     ) -> None:
         self._client = client
         self._system_prompt = system_prompt
+        self._dialogue_style = dialogue_style
         self._view_builder = view_builder or CloudViewBuilder()
         self._timeout_s = timeout_s
         self._max_chars = max(1, int(max_chars))
@@ -52,13 +54,15 @@ class ProactiveAgent:
     ) -> ProactiveDecision:
         messages = self._messages(snapshot, soul)
         try:
-            response = self._client.chat(
+            reply = self._client.chat(
                 messages,
                 timeout_s=self._timeout_s,
                 temperature=0.5,
                 max_tokens=100,
             )
-            raw = self._content(response)
+            raw = reply.text
+            if not raw.strip():
+                raise CloudError("invalid response: empty message content")
         except CloudError:
             logger.warning("proactive cloud decision failed", exc_info=True)
             return ProactiveDecision("silent", "", "cloud_error", None)
@@ -95,7 +99,14 @@ class ProactiveAgent:
             '{"action":"speak|silent","text":"","reason":""}。'
         )
         system = "\n\n".join(
-            part for part in (instruction, f"人格与约束：\n{personality}", PROACTIVE_RULES) if part
+            part
+            for part in (
+                instruction,
+                f"人格与约束：\n{personality}",
+                self._dialogue_style,
+                PROACTIVE_RULES,
+            )
+            if part
         )
         view = self._view_builder.format(snapshot, "")
         return [
@@ -118,16 +129,6 @@ class ProactiveAgent:
             },
             {"role": "user", "content": view},
         ]
-
-    @staticmethod
-    def _content(response: dict) -> str:
-        try:
-            content = response["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise CloudError("invalid response: no message content") from exc
-        if not isinstance(content, str) or not content.strip():
-            raise CloudError("invalid response: empty message content")
-        return content
 
     @staticmethod
     def _parse_object(raw: str) -> dict:

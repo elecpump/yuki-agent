@@ -93,6 +93,9 @@ class MemoryAccess:
             purpose,
         )
 
+    def recent_scenarios(self, *, purpose: MemoryPurpose, since: float) -> list[dict]:
+        return self._policy.filter(self._manager.recent_scenarios(since), purpose)
+
     def personality_evidence(self) -> list[dict]:
         """Return only stable preferences matured by the automatic evolver."""
         preferences = self.list(

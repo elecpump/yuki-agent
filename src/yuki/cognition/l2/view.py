@@ -28,6 +28,8 @@ class CloudViewBuilder:
     def enrich(self, snapshot: ContextSnapshot, memory: MemoryManager | None,
                utterance: str) -> ContextSnapshot:
         memories = self._retrieve_memory(memory, utterance)
+        if snapshot.companion_active:
+            memories = [m for m in memories if not m.get("metadata", {}).get("companion_kind")]
         return replace(snapshot, long_term_memory=tuple(memories))
 
     def _retrieve_memory(self, memory, utterance) -> list[dict]:

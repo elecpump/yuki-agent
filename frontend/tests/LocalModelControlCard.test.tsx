@@ -41,9 +41,19 @@ describe("LocalModelControlCard", () => {
 
     render(<LocalModelControlCard />);
 
-    expect(await screen.findByText("配置禁用")).toBeInTheDocument();
+    expect(await screen.findByText("不可用")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "本地对话模型" })).toBeDisabled();
-    expect(screen.getByText("运行时设置；Yuki 重启后恢复配置值")).toBeInTheDocument();
+    expect(screen.queryByText("仅本次运行")).not.toBeInTheDocument();
+  });
+
+  it("announces an unreadable status without showing the technical error", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("local model socket disconnected")));
+
+    render(<LocalModelControlCard />);
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("无法获取状态"));
+    expect(screen.getByRole("switch", { name: "本地对话模型" })).toBeDisabled();
+    expect(screen.queryByText("local model socket disconnected")).not.toBeInTheDocument();
   });
 
   it("locks an enabled switch as soon as a disable operation is submitted", async () => {
@@ -75,10 +85,13 @@ describe("LocalModelControlCard", () => {
 
     render(<LocalModelControlCard />);
     const control = await screen.findByRole("switch", { name: "本地对话模型" });
-    expect(control).toBeChecked();
+    await waitFor(() => expect(control).toBeChecked());
+    expect(screen.getByText("仅本次运行")).toBeInTheDocument();
+    expect(screen.queryByText(/模型驻留|活跃调用/)).not.toBeInTheDocument();
 
     fireEvent.click(control);
     await waitFor(() => expect(control).toBeDisabled());
+    expect(screen.getByRole("status")).toHaveTextContent("处理中");
     expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
       method: "PUT",
       body: JSON.stringify({ enabled: false, idempotency_key: "disable-request" }),
