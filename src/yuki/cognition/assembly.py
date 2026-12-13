@@ -52,6 +52,7 @@ from yuki.cognition.vad import FsmnVadBackend
 from yuki.config import Config
 from yuki.functions.memory_tools import register_memory_functions
 from yuki.functions.perception_tools import register_perception_tools
+from yuki.functions.web_search import register_web_search
 from yuki.functions.registry import FunctionRegistry
 from yuki.functions.service import register_function_services
 from yuki.functions.soul_tools import register_soul_functions
@@ -239,10 +240,11 @@ class CognitionAssembler:
         if self.registry is None:
             register_builtin_system(registry)
         register_memory_functions(registry, memory)
+        cloud_client = self._build_cloud_client()
+        register_web_search(registry, self.config.web_search, cloud_client)
         self._register_perception_functions(registry, pipeline)
         register_function_services(self.bus, registry)
 
-        cloud_client = self._build_cloud_client()
         bridge = self._build_bridge(registry, client=cloud_client)
         persona_store = PersonaStore(
             self.config.persona.snapshots_path,
@@ -566,6 +568,8 @@ class CognitionAssembler:
             loop_kw={
                 "dialogue_style": YUKI_DIALOGUE_STYLE if self._companion_voice_enabled else "",
                 "max_duration_s": self.config.agent_loop.max_duration_s,
+                "research_duration_s": self.config.web_search.research_duration_s,
+                "web_duration_s": self.config.web_search.max_duration_s,
                 "tool_result_max_chars": self.config.agent_loop.tool_result_max_chars,
                 "compact_threshold_tokens": self.config.agent_loop.compact_threshold_tokens,
                 "transition_fallback": self.config.agent_loop.transition_fallback,

@@ -191,6 +191,12 @@ class LocalComposer:
             available=available,
             current_turn=f"用户：{utterance}",
         )
+        if snapshot and snapshot.recent_turns:
+            # Previous replies may have come from a tool-enabled cloud turn.
+            available = add_dialogue_style(
+                messages, "本轮没有联网工具。禁止声称已搜索、打开网页或正在后台查询。",
+                available=available, current_turn=f"用户：{utterance}",
+            )
         if self._dialogue_style and _MIC_CHECK.fullmatch(utterance.strip()):
             # Prior test replies are especially prone to being echoed verbatim.
             check = [

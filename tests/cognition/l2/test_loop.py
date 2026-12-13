@@ -518,3 +518,60 @@ def test_context_timeout_is_distinguished_from_cloud_timeout(loop_type):
     result = loop.run("你好")
     assert result["failure_reason"] == "context_timeout"
     assert not client.calls
+
+
+def test_research_turn_has_separate_time_budget(loop_type) -> None:
+    now = [0.0]
+    registry = FunctionRegistry()
+
+    @registry.tool("web.research", description="research")
+    def research(_):
+        now[0] += 18
+        return {"verdict": "insufficient"}
+
+    call = ToolCall(id="research-1", name="web_research")
+    client = TurnClient([ChatReply(tool_calls=(call,)), ChatReply("证据不足"), ChatReply("你好")])
+    loop = loop_type(client, registry, system_prompt="test", clock=lambda: now[0],
+                     max_duration_s=15, research_duration_s=40)
+    assert loop.run("核验")["text"] == "证据不足"
+    assert client.calls[1][2] == 22
+    assert loop.run("你好")["text"] == "你好"
+    assert client.calls[2][2] == 15
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("查一查南京今天的天气。", "general"), ("今天有哪些科技新闻？", "news"),
+])
+def test_web_mode_context_and_final_round(loop_type, question, expected, monkeypatch):
+    from datetime import date
+    from unittest.mock import Mock
+    from yuki.cognition.context.snapshot import ContextSnapshot
+
+    log = Mock()
+    monkeypatch.setattr("yuki.cognition.l2.loop.get_toolcall_logger", lambda: log)
+    registry = FunctionRegistry()
+    observed = []
+
+    class Params(BaseModel):
+        topic: str
+        query: str
+
+    @registry.tool("web.search", description="search", params=Params)
+    def search(params):
+        observed.append(params.topic)
+        return {"results": []}
+
+    args = json.dumps({"query": "unique-private-test", "topic": "news"})
+    call = ToolCall(id="search-1", name="web_search", arguments=args)
+    client = TurnClient([ChatReply(tool_calls=(call,)), ChatReply("没有结果"), ChatReply("查询词")])
+    loop = loop_type(client, registry, system_prompt="test", max_steps=2, web_duration_s=30)
+    result = loop.run(question)
+    assert observed == [expected]
+    assert date.today().isoformat() in client.calls[0][0][0]["content"]
+    assert client.calls[1][1] is None
+    assert client.calls[1][2] > 15
+    assert result["web_used"] and result["web_query"] == "unique-private-test"
+    loop.run("什么关键词？", ContextSnapshot(previous_web_query=result["web_query"]))
+    assert "unique-private-test" in client.calls[2][0][1]["content"]
+    assert "unique-private-test" not in str(log.info.call_args_list)
+    assert log.info.call_count == 1

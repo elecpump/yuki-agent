@@ -236,6 +236,14 @@ class CloudConfig(BaseModel):
     max_turns: int = Field(3, ge=1)
 
 
+class WebSearchConfig(BaseModel):
+    max_duration_s: float = Field(30.0, ge=1, le=120)
+    research_duration_s: float = Field(40.0, ge=1, le=120)
+    enabled: bool = True
+    api_key_env: str = "YUKI_TAVILY_API_KEY"
+    timeout_s: float = Field(5.0, ge=0.1, le=30)
+
+
 class AgentLoopConfig(BaseModel):
     text_backend: Literal["native", "langgraph"] = "native"
     desktop_checkpoint_path: str = Field("data/desktop_workflows.db", min_length=1)
@@ -373,6 +381,7 @@ class Config(BaseModel):
     stt: SttConfig = Field(default_factory=SttConfig)
     tts: TtsConfig = Field(default_factory=TtsConfig)
     cloud: CloudConfig = Field(default_factory=CloudConfig)
+    web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     agent_loop: AgentLoopConfig = Field(default_factory=AgentLoopConfig)
     soul: SoulConfig = Field(default_factory=SoulConfig)
     perception: PerceptionConfig = Field(default_factory=PerceptionConfig)
@@ -420,6 +429,7 @@ class Config(BaseModel):
             ("stt", SttConfig),
             ("tts", TtsConfig),
             ("cloud", CloudConfig),
+            ("web_search", WebSearchConfig),
             ("agent_loop", AgentLoopConfig),
             ("soul", SoulConfig),
             ("perception", PerceptionConfig),

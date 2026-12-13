@@ -140,6 +140,12 @@ cloud:
   api_key_env: YUKI_CLOUD_API_KEY
   timeout_s: 10.0
   max_turns: 3  # deprecated: agent_loop.max_steps takes precedence
+web_search:
+  max_duration_s: 30.0
+  research_duration_s: 40.0
+  enabled: true  # Only registered when the API key is present.
+  api_key_env: YUKI_TAVILY_API_KEY
+  timeout_s: 5.0
 agent_loop:
   text_backend: native  # langgraph 用于路由到云端的文本对话，需安装 langgraph extra
   desktop_checkpoint_path: data/desktop_workflows.db

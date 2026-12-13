@@ -1214,3 +1214,24 @@ def test_live_screen_failure_reports_only_verified_window_without_cloud():
     hub = DecisionHub(FakeBus(), bridge=CloudBridge(object(), registry), local_enabled=False)
     answer = hub.handle_chat_request({"text": "帮我识别一下桌面"})["text"]
     assert "编辑器" in answer and "还没读到" in answer
+
+
+def test_web_followups_override_local_guess_then_release(tmp_path):
+    memory = MemoryManager(MemoryStore(tmp_path / "web.db"))
+    loop = FakeLoop()
+    composer = FakeComposer()
+    hub = DecisionHub(
+        FakeBus(), memory=memory, loop=loop,
+        local_router=FakeRouter(RouterDecision(GateRoute.LOCAL, 0.9)),
+        local_composer=composer, local_enabled=True,
+    )
+    try:
+        for text in ("查一查南京今天的天气。", "你用的啥关键词，让你查南京的，为什么能查到美国来？",
+                     "查好了没？", "打开气象局首页看一看。"):
+            assert hub.handle_chat_request({"text": text})["text"] == "cloud reply"
+        assert not composer.calls
+        assert hub.handle_chat_request({"text": "今天有点累"})["text"] == "local reply"
+        assert hub.handle_chat_request({"text": "继续"})["text"] == "local reply"
+        assert len(loop.calls) == 4
+    finally:
+        memory.close()

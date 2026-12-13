@@ -25,6 +25,7 @@ from yuki.cognition.brain.proactive_controller import ProactiveController
 from yuki.cognition.brain.voice_stream import VoiceStream
 from yuki.cognition.context.snapshot import ContextSnapshot
 from yuki.cognition.desktop_intent import requests_screen
+from yuki.cognition.web_intent import requests_web, web_followup
 from yuki.cognition.l2.chat import CloudError, DesktopAnalysisUnavailable
 from yuki.cognition.l2.failure import L2_UNAVAILABLE_NOTICE, LOOP_HINTS, cloud_failure_hint
 from yuki.logger import get_decision_logger, get_logger
@@ -121,6 +122,8 @@ class DecisionHub:
         self._local_router = local_router
         self._local_composer = local_composer
         self._local_enabled = local_enabled
+        self._web_until = 0.0
+        self._web_query = ""
         self._decision_lock = threading.Lock()
         self._desktop_runs: dict[str, tuple[str, Future[dict]]] = {}
         self._probe_lock = threading.Lock()
@@ -624,6 +627,16 @@ class DecisionHub:
                 decision = replace(decision, emotion=Emotion.JOY.value)
         if isinstance(stream, VoiceStream) and decision is not None:
             stream.emotion = decision.emotion
+        continuing = self._clock() < self._web_until and web_followup(text)
+        if continuing:
+            snapshot = replace(snapshot, previous_web_query=self._web_query)
+        else:
+            self._web_query = ""
+            self._web_until = 0.0
+        if continuing or requests_web(text):
+            self._web_until = self._clock() + 180
+            if decision is not None:
+                decision = replace(decision, route=GateRoute.CLOUD)
         if decision is None:
             return self._cloud_or_notice(
                 text,
@@ -876,6 +889,9 @@ class DecisionHub:
                 interrupt_check=interrupt_check if publish_reply else None,
                 **({"on_delta": stream.emit} if stream is not None else {}),
             )
+            if not crisis and result.get("web_used"):
+                self._web_until = self._clock() + 180
+                self._web_query = result.get("web_query") or self._web_query
         except Exception as exc:
             return {
                 "hint": cloud_failure_hint(exc),

@@ -28,6 +28,7 @@ class ContextSnapshot:
     companion_hint: str = ""
     topic_id: int | None = None
     companion_active: bool = False
+    previous_web_query: str = ""
 
 
 class ContextProjector:
