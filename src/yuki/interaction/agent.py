@@ -7,7 +7,7 @@ from yuki.bus import BusError
 from yuki.cognition.brain.hub import COGNITION_AWAKE_SERVICE
 from yuki.config import Config
 from yuki.health import HealthStatus
-from yuki.interaction.audio_output import AudioPlayer
+from yuki.interaction.audio_output import NATIVE_SAMPLE_RATES, AudioPlayer
 from yuki.interaction.hotkey import HotkeyManager
 from yuki.interaction.tts_controller import TtsController
 from yuki.payloads import ReplyPayload
@@ -68,7 +68,10 @@ class InteractionAgent(ProcessAgent):
         self._hotkeys = hotkeys or HotkeyManager()
         self._tts = tts or TtsController(
             tts_model,
-            AudioPlayer(chunk_size=config.tts.chunk_size),
+            AudioPlayer(
+                sample_rate=NATIVE_SAMPLE_RATES[config.tts.backend],
+                chunk_size=config.tts.chunk_size,
+            ),
             self.bus,
             transition_grace_s=config.agent_loop.transition_grace_s,
         )

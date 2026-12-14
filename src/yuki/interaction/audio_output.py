@@ -5,7 +5,8 @@ from collections.abc import Callable, Iterable
 from yuki.logger import get_logger
 
 
-TTS_SAMPLE_RATE = 22050
+# The worker sends headerless mono PCM at the backend's native rate.
+NATIVE_SAMPLE_RATES = {"cosyvoice3": 24000, "indextts": 22050}
 logger = get_logger("yuki.interaction.audio_output")
 
 
@@ -15,10 +16,12 @@ class AudioPlayer:
     def __init__(
         self,
         *,
+        sample_rate: int = NATIVE_SAMPLE_RATES["indextts"],
         chunk_size: int = 1024,
         stream_factory: Callable[[], object] | None = None,
         module_loader: Callable[[str], object] = importlib.import_module,
     ) -> None:
+        self._sample_rate = sample_rate
         self._chunk_size = int(chunk_size)
         self._stream_factory = stream_factory
         self._module_loader = module_loader
@@ -72,7 +75,7 @@ class AudioPlayer:
             self._stream = self._audio.open(
                 format=pyaudio.paInt16,
                 channels=1,
-                rate=TTS_SAMPLE_RATE,
+                rate=self._sample_rate,
                 output=True,
                 frames_per_buffer=self._chunk_size,
             )

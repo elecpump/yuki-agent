@@ -27,7 +27,7 @@ omniparser = ["torch", "torchvision"]
 asr = ["openwakeword", "onnxruntime", "funasr"]
 tts = [
     "pyaudio", "torch", "torchaudio", "transformers", "huggingface-hub<2",
-    "soxr>=0.5", "soundfile", "librosa", "modelscope", "onnxruntime", "openai-whisper",
+    "soundfile", "librosa", "modelscope", "onnxruntime", "openai-whisper",
     "HyperPyYAML==1.2.3", "hydra-core", "inflect", "wetext", "pyarrow", "pyworld",
     "conformer", "diffusers==0.37.1", "x-transformers==2.11.24", "lightning", "gdown",
 ]

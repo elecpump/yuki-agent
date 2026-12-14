@@ -314,8 +314,24 @@ class TtsController:
 
     def _sentences(self, job: _SpeechJob):
         assert job.parts is not None
-        yield job.text
+        part = job.text
         while True:
+            # Let the model plan intonation across sentences. Wait at most once
+            # per group, then drain whatever arrived during the previous inference.
+            with self._condition:
+                if len(part) <= 24 and not job.parts:
+                    self._condition.wait_for(
+                        lambda: job.parts or not self._is_current(job), timeout=0.45
+                    )
+                if not self._is_current(job):
+                    return
+                while job.parts and job.parts[0]:
+                    following = job.parts[0]
+                    space = " " if part[-1].isascii() and following[0].isascii() else ""
+                    if len(part) + len(space) + len(following) > 60:
+                        break
+                    part += space + job.parts.popleft()
+            yield part
             with self._condition:
                 ready = self._condition.wait_for(
                     lambda: job.parts or not self._is_current(job), timeout=30
@@ -325,7 +341,6 @@ class TtsController:
                 part = job.parts.popleft()
             if part is None:
                 return
-            yield part
 
     def _stream_audio(self, job: _SpeechJob, emotion_vector):
         # Keep synthesis ahead of blocking sound-card writes, with bounded PCM buffering.
@@ -346,7 +361,9 @@ class TtsController:
                 for sentence in self._sentences(job):
                     if closed.is_set() or not self._is_current(job):
                         return
-                    for pcm in self._model.synthesize_stream(sentence, emotion_vector=emotion_vector):
+                    for pcm in self._model.synthesize_stream(
+                        sentence, emotion_vector=emotion_vector, presegmented=True
+                    ):
                         if not put(pcm):
                             return
             except Exception as exc:

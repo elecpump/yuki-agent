@@ -407,6 +407,7 @@ class TtsJobStore(_StreamingJobStore[bytes]):
             emotion_vector=payload.get("emotion_vector"),
             ref_audio=payload.get("ref_audio"),
             lang=payload.get("lang"),
+            presegmented=bool(payload.get("presegmented")),
         )
         for chunk in chunks:
             emit(bytes(chunk))

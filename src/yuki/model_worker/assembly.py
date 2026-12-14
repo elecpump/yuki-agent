@@ -119,8 +119,10 @@ def assemble_model_worker(
         enabled=config.local_brain.enabled,
     )
 
-    tts_class = CosyVoice3Model if config.tts.backend == "cosyvoice3" else IndexTTSModel
-    tts = tts_class(config.tts)
+    if config.tts.backend == "cosyvoice3":
+        tts = CosyVoice3Model(config.tts, warmup_inference=config.models.policies["tts"].warmup)
+    else:
+        tts = IndexTTSModel(config.tts)
     _register_model(
         manager,
         "tts",

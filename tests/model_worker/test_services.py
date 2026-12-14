@@ -42,7 +42,7 @@ class FakeStt:
 
 class FakeTts:
     def synthesize_stream(self, text, **kwargs):
-        del kwargs
+        self.options = kwargs
         yield text.encode()
 
 
@@ -232,7 +232,8 @@ def test_inference_services_decode_payloads_and_tts_replays_unacked_chunk():
     manager = ModelManager(vram_safety_margin_mb=0)
     _register(manager, "vlm", FakeVlm(), 30)
     _register(manager, "stt", FakeStt(), 90)
-    _register(manager, "tts", FakeTts(), 80)
+    tts = FakeTts()
+    _register(manager, "tts", tts, 80)
     scheduler = ModelInferenceScheduler(concurrency=1)
     jobs = register_inference_services(bus, manager, scheduler)
     try:
@@ -251,7 +252,9 @@ def test_inference_services_decode_payloads_and_tts_replays_unacked_chunk():
         )
         assert recognized["text"] == "16000:1.0"
 
-        bus.services["model/tts_synthesize"]({"job_id": "job", "text": "pcm"})
+        bus.services["model/tts_synthesize"](
+            {"job_id": "job", "text": "pcm", "presegmented": True}
+        )
         first = bus.services["model/tts_next"](
             {"job_id": "job", "after_seq": 0, "wait_ms": 1000}
         )
@@ -260,6 +263,7 @@ def test_inference_services_decode_payloads_and_tts_replays_unacked_chunk():
         )
         assert first == replay
         assert base64.b64decode(first["pcm_b64"]) == b"pcm"
+        assert tts.options["presegmented"] is True
     finally:
         if jobs is not None:
             jobs.close()

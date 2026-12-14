@@ -258,6 +258,8 @@ class TtsClient(_ModelClient):
         emotion_vector: list[float] | None = None,
         ref_audio: str | None = None,
         lang: str | None = None,
+        *,
+        presegmented: bool = False,
     ) -> Iterator[bytes]:
         job_id = uuid.uuid4().hex
         self._bus.request(
@@ -268,6 +270,7 @@ class TtsClient(_ModelClient):
                 "emotion_vector": emotion_vector,
                 "ref_audio": ref_audio,
                 "lang": lang,
+                "presegmented": presegmented,
             },
             timeout_ms=self._timeout_ms,
         )

@@ -119,7 +119,8 @@ def test_tts_client_long_poll_and_cancel():
         }
     )
     client = TtsClient(bus, wait_ms=10)
-    chunks = client.synthesize_stream("hello")
+    chunks = client.synthesize_stream("hello", presegmented=True)
+    assert bus.calls[0][1]["presegmented"] is True
     assert next(chunks) == b"pcm"
     client.cancel()
     assert any(call[0] == "model/tts_cancel" for call in bus.calls)

@@ -216,6 +216,7 @@ class TtsConfig(BaseModel):
     backend: Literal["cosyvoice3", "indextts"] = "cosyvoice3"
     cosyvoice_model_dir: str = "checkpoints/Fun-CosyVoice3-0.5B"
     cosyvoice_fp16: bool = True
+    cosyvoice_cuda_graph: bool = True
     enabled: bool = False
     cfg_path: str = "checkpoints/config.yaml"
     model_dir: str = "checkpoints"

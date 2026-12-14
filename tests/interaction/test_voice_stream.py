@@ -26,7 +26,13 @@ class DispatchBus(FakeBus):
 
 
 class SpeechModel:
-    def synthesize_stream(self, text, emotion_vector=None):
+    def __init__(self):
+        self.flags = []
+        self.tones = []
+
+    def synthesize_stream(self, text, emotion_vector=None, *, presegmented=False):
+        self.flags.append(presegmented)
+        self.tones.append(emotion_vector)
         yield text.encode()
 
 
@@ -80,7 +86,7 @@ def test_voice_plays_first_sentence_before_last_token_and_never_replays(local):
                 resume.set()
             future.result(timeout=2)
         _wait_until(lambda: not controller.is_active)
-        assert [pcm.decode() for _, pcm in player.events] == ["第一句。", "接下来！", "还有尾句"]
+        assert b"".join(pcm for _, pcm in player.events).decode() == "第一句。接下来！还有尾句"
         events = [t for t, _ in bus.published if t in (Topics.TTS_SPEAKING, Topics.TTS_FINISHED)]
         assert events == [Topics.TTS_SPEAKING, Topics.TTS_FINISHED]
         replies = [p for t, p in bus.published if t == Topics.REPLY]
@@ -93,7 +99,8 @@ def test_voice_plays_first_sentence_before_last_token_and_never_replays(local):
 def test_voice_reset_and_cancel_do_not_play_stale_tail():
     bus = DispatchBus()
     player = FakePlayer()
-    controller = TtsController(SpeechModel(), player, bus)
+    model = SpeechModel()
+    controller = TtsController(model, player, bus)
     agent = InteractionAgent(Config(), bus=bus, hotkeys=FakeHotkeys(), tts=controller)
     agent.setup()
     try:
@@ -108,6 +115,7 @@ def test_voice_reset_and_cancel_do_not_play_stale_tail():
         controller.speak("新回复", reply_id="new")
         _wait_until(lambda: ("write", "新回复".encode()) in player.events)
         assert [v.decode() for k, v in player.events if k == "write"] == ["数值为3.14。", "新回复"]
+        assert model.flags == [True, False]
     finally:
         agent.teardown()
 
@@ -144,3 +152,37 @@ def test_local_stream_cancels_on_new_input():
     hub = DecisionHub(bus, local_enabled=True, local_router=Router(), local_composer=Composer())
     hub.on_user_utterance(Topics.USER_UTTERANCE, {"text": "你好", "ts": time.time()})
     assert [p["kind"] for t, p in bus.published if t == Topics.REPLY] == ["segment", "cancel"]
+
+
+def test_tiny_interjection_joins_next_phrase_and_preserves_end():
+    player = FakePlayer()
+    controller = TtsController(SpeechModel(), player, FakeBus())
+    try:
+        controller.speak("好呀！", kind="segment", reply_id="a")
+        controller.speak("我知道了。", kind="segment", reply_id="a")
+        controller.speak("嗯。", kind="stream_end", reply_id="a")
+        _wait_until(lambda: bool(player.events) and not controller.is_active)
+        parts = [chunk.decode() for _, chunk in player.events]
+        assert parts[0].startswith("好呀！我知道了。")
+        assert "".join(parts) == "好呀！我知道了。嗯。"
+    finally:
+        controller.shutdown()
+
+
+def test_grouping_keeps_one_tone_and_limits_text_per_call():
+    player = FakePlayer()
+    model = SpeechModel()
+    controller = TtsController(model, player, FakeBus())
+    try:
+        with controller._condition:
+            controller.speak("今天天气很好。", "joy", kind="segment", reply_id="a")
+            for part in ("我们去散步吧！", "长" * 55):
+                controller.speak(part, "sadness", kind="segment", reply_id="a")
+            controller.speak("", kind="stream_end", reply_id="a")
+        _wait_until(lambda: len(player.events) == 2)
+        assert [chunk.decode() for _, chunk in player.events] == [
+            "今天天气很好。我们去散步吧！", "长" * 55,
+        ]
+        assert model.tones[0] and model.tones[0] == model.tones[1]
+    finally:
+        controller.shutdown()

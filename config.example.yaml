@@ -124,6 +124,7 @@ tts:
   backend: cosyvoice3
   cosyvoice_model_dir: checkpoints/Fun-CosyVoice3-0.5B
   cosyvoice_fp16: true
+  cosyvoice_cuda_graph: true
   enabled: false
   cfg_path: checkpoints/config.yaml
   model_dir: checkpoints

@@ -1,4 +1,19 @@
-from yuki.interaction.audio_output import AudioPlayer
+from unittest.mock import MagicMock
+
+import pytest
+
+from yuki.interaction.audio_output import NATIVE_SAMPLE_RATES, AudioPlayer
+
+
+@pytest.mark.parametrize("backend, rate", [("cosyvoice3", 24000), ("indextts", 22050)])
+def test_native_playback_rate(backend, rate):
+    module = MagicMock()
+    player = AudioPlayer(sample_rate=NATIVE_SAMPLE_RATES[backend], module_loader=lambda name: module)
+    try:
+        assert player.play_stream([b"\x00\x00"])
+        assert module.PyAudio.return_value.open.call_args.kwargs["rate"] == rate
+    finally:
+        player.close()
 
 
 class FakeStream:

@@ -244,6 +244,8 @@ class IndexTTSModel(_LocalTTSModel):
         emotion_vector: list[float] | None = None,
         ref_audio: str | None = None,
         lang: str | None = None,
+        *,
+        presegmented: bool = False,
     ) -> Iterator[bytes]:
         model = self._load()
         normalized = None
