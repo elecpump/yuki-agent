@@ -1,5 +1,6 @@
 from collections import deque
 from collections.abc import Callable
+from typing import Protocol
 
 import numpy as np
 
@@ -7,6 +8,15 @@ from yuki.cognition.vad import FsmnVadBackend
 from yuki.logger import get_logger
 
 logger = get_logger("yuki.cognition.speech_buffer")
+
+
+class SpeechSegmenter(Protocol):
+    on_utterance: Callable[[np.ndarray], None] | None
+    on_partial: Callable[[np.ndarray], None] | None
+
+    def add_frame(self, samples: np.ndarray) -> None: ...
+    def has_speech(self) -> bool: ...
+    def reset(self) -> None: ...
 
 
 class SpeechBuffer:

@@ -12,4 +12,5 @@ class Topics:
     MIC = "audio/mic"
     TTS_REF = "audio/tts_ref"
     TTS_SPEAKING = "event/tts_speaking"
+    VOICE_INTERRUPT = "event/voice_interrupt"
     TTS_FINISHED = "event/tts_finished"

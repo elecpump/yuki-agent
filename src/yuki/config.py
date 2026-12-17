@@ -185,6 +185,12 @@ class OmniParserConfig(BaseModel):
     timeout_ms: int = Field(6000, ge=1)
 
 
+class VoiceConfig(BaseModel):
+    backend: Literal["native", "livekit"] = "native"
+    # Only allow an enrolled speaker to interrupt playback.
+    verified_interruption: bool = False
+
+
 class SttVadConfig(BaseModel):
     model: str = "fsmn-vad"
     vad_interval_ms: int = Field(400, ge=50, le=5000)
@@ -379,6 +385,7 @@ class Config(BaseModel):
     local_brain: LocalBrainConfig = Field(default_factory=LocalBrainConfig)
     vlm: VlmConfig = Field(default_factory=VlmConfig)
     omniparser: OmniParserConfig = Field(default_factory=OmniParserConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
     stt: SttConfig = Field(default_factory=SttConfig)
     tts: TtsConfig = Field(default_factory=TtsConfig)
     cloud: CloudConfig = Field(default_factory=CloudConfig)
@@ -427,6 +434,7 @@ class Config(BaseModel):
             ("local_brain", LocalBrainConfig),
             ("vlm", VlmConfig),
             ("omniparser", OmniParserConfig),
+            ("voice", VoiceConfig),
             ("stt", SttConfig),
             ("tts", TtsConfig),
             ("cloud", CloudConfig),

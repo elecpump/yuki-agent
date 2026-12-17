@@ -1,6 +1,7 @@
 import logging
 import os
 import queue
+import socket
 import hmac
 import time
 import threading
@@ -340,6 +341,11 @@ class BusNode(_Base):
 
         self._pub_queue: queue.Queue = queue.Queue(maxsize=max(1, hwm))
         self._dealer_outbox: queue.Queue = queue.Queue(maxsize=max(1, hwm * 2))
+        # Only the dealer thread may touch its ZeroMQ socket. Wake its poll when
+        # another thread queues a request or reply instead of waiting for a tick.
+        self._wake_read, self._wake_write = socket.socketpair()
+        self._wake_read.setblocking(False)
+        self._wake_write.setblocking(False)
         lane_queue_size = max(1, responder_queue_size or hwm)
         self._responder_queues: dict[str, queue.Queue] = {
             "control": queue.Queue(maxsize=lane_queue_size),
@@ -421,14 +427,31 @@ class BusNode(_Base):
             self._dropped_count += n
 
     def _enqueue_dealer(self, frames: list, timeout_s: float | None = None) -> bool:
+        if self._stop.is_set():
+            return False
         try:
             if timeout_s is None:
                 self._dealer_outbox.put_nowait(frames)
             else:
                 self._dealer_outbox.put(frames, timeout=timeout_s)
+            self._wake_dealer()
             return True
         except queue.Full:
             return False
+
+    def _wake_dealer(self) -> None:
+        try:
+            self._wake_write.send(b"\x01")
+        except BlockingIOError:
+            pass  # A previous notification is already pending.
+        except OSError:
+            if not self._stop.is_set():
+                raise
+
+    def close(self) -> None:
+        super().close()
+        self._wake_read.close()
+        self._wake_write.close()
 
     def _register_frames(self, service: str) -> list:
         frames = [b"REGISTER"]
@@ -535,6 +558,7 @@ class BusNode(_Base):
 
 
     def _on_stop(self) -> None:
+        self._wake_dealer()
         with self._handlers_lock:
             for worker_queue in self._handler_queues.values():
                 try:
@@ -619,6 +643,10 @@ class BusNode(_Base):
                 self._bump_error()
                 return
     def _dealer_loop(self) -> None:
+        poller = zmq.Poller()
+        poller.register(self._dealer, zmq.POLLIN)
+        wake_fd = self._wake_read.fileno()
+        poller.register(wake_fd, zmq.POLLIN)
         while not self._stop.is_set():
             self._loop_heartbeats["dealer"] = time.monotonic()
             while True:
@@ -632,7 +660,10 @@ class BusNode(_Base):
                     logger.error("dealer loop stopped", exc_info=True)
                     self._bump_error()
                     return
-            if not self._dealer.poll(50):
+            events = dict(poller.poll(100))
+            if wake_fd in events:
+                self._wake_read.recv(4096)
+            if self._dealer not in events:
                 continue
             try:
                 frames = self._dealer.recv_multipart()

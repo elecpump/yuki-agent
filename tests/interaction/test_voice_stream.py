@@ -154,6 +154,30 @@ def test_local_stream_cancels_on_new_input():
     assert [p["kind"] for t, p in bus.published if t == Topics.REPLY] == ["segment", "cancel"]
 
 
+@pytest.mark.parametrize(
+    ("text", "waits"),
+    [("这是完整句子。", []), ("好呀！", [0.08]), ("还没有说完，", [0.08])],
+)
+def test_first_part_waits_only_for_short_or_incomplete_phrases(text, waits):
+    from collections import deque
+    from unittest.mock import patch
+
+    from yuki.interaction.tts_controller import _SpeechJob
+
+    controller = TtsController(SpeechModel(), FakePlayer(), FakeBus())
+    job = _SpeechJob(1, text, "neutral", parts=deque())
+    try:
+        with patch.object(controller._condition, "wait_for") as wait:
+            parts = controller._sentences(job)
+            assert next(parts) == text
+            assert [call.kwargs["timeout"] for call in wait.call_args_list] == waits
+            job.parts.append("下一句。")
+            assert next(parts) == "下一句。"
+            assert wait.call_args.kwargs["timeout"] == 0.45
+    finally:
+        controller.shutdown()
+
+
 def test_tiny_interjection_joins_next_phrase_and_preserves_end():
     player = FakePlayer()
     controller = TtsController(SpeechModel(), player, FakeBus())

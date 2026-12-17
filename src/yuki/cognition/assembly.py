@@ -45,7 +45,7 @@ from yuki.cognition.l2.proactive import ProactiveAgent
 from yuki.cognition.l2.view import CloudViewBuilder
 from yuki.cognition.local_model_control import LocalChatControl
 from yuki.cognition.pipeline import PerceptionPipeline, build_pipeline
-from yuki.cognition.speech_buffer import SpeechBuffer
+from yuki.cognition.speech_buffer import SpeechBuffer, SpeechSegmenter
 from yuki.cognition.voiceprint import CampPlus, Voiceprint
 from yuki.cognition.text_client import TextClient
 from yuki.cognition.vad import FsmnVadBackend
@@ -221,6 +221,10 @@ class CognitionAssembler:
                     ScreenElements(omniparser_config).extract if omniparser_config.enabled else None
                 ),
                 respond_to_verified_speech=self.config.stt.respond_to_verified_speech,
+                verified_interruption=(
+                    self.config.voice.backend == "livekit"
+                    and self.config.voice.verified_interruption
+                ),
                 continuous_listening=(
                     self.config.stt.enabled and self.config.stt.continuous_listening
                 ),
@@ -504,9 +508,13 @@ class CognitionAssembler:
                 break
         return related
 
-    def _build_speech_buffer(self) -> SpeechBuffer:
+    def _build_speech_buffer(self) -> SpeechSegmenter:
         stt_cfg = self.config.stt
         vad_cfg = stt_cfg.vad
+        if self.config.voice.backend == "livekit" and stt_cfg.enabled:
+            from yuki.voice.silero import SileroBuffer
+
+            return SileroBuffer(stt_cfg)
         vad = FsmnVadBackend(
             model=vad_cfg.model,
             device=stt_cfg.device,

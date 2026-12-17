@@ -103,6 +103,10 @@ omniparser:
   image_size: 640  # 小图标较多时可提高到 960 或 1280，推理开销也会增加
   confidence_threshold: 0.05
   timeout_ms: 6000
+voice:
+  backend: native  # native | livekit (pip install -e ".[livekit]")
+  verified_interruption: false  # LiveKit + continuous_listening + enrolled voiceprint
+
 stt:
   continuous_listening: false  # 自动监听，按称呼或请求筛选对话
   respond_to_verified_speech: false  # 开启后，声纹匹配的闲聊也会进入对话

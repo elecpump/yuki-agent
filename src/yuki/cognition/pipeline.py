@@ -22,7 +22,7 @@ from yuki.cognition.situation import (
     scroll_band,
     source_id_for,
 )
-from yuki.cognition.speech_buffer import SpeechBuffer
+from yuki.cognition.speech_buffer import SpeechSegmenter
 from yuki.cognition.stt import SpeechRecognizer
 from yuki.cognition.text_client import TextClient
 from yuki.cognition.vlm import VisualUnderstander
@@ -118,7 +118,7 @@ class PerceptionPipeline:
         stt: SpeechRecognizer,
         frame_client: FrameClient,
         bus,
-        speech_buffer: SpeechBuffer | None = None,
+        speech_buffer: SpeechSegmenter | None = None,
         text_client: TextClient | None = None,
         text_summary_chars: int = 500,
         text_key_point_chars: int = 160,
@@ -136,6 +136,7 @@ class PerceptionPipeline:
         start_asr_watchdog: bool = True,
         *,
         respond_to_verified_speech: bool = False,
+        verified_interruption: bool = False,
         vlm_enabled: bool = True,
         background_vlm_enabled: bool = False,
         screen_element_extractor: Callable[[dict], dict] | None = None,
@@ -145,6 +146,8 @@ class PerceptionPipeline:
         self._stt = stt
         self._voiceprint = voiceprint
         self._respond_to_verified_speech = respond_to_verified_speech
+        self._verified_interruption = verified_interruption and continuous_listening
+        self._interruptible_reply: dict | None = None
         self._last_voice_result: dict | None = None
         self._resume_voice = False
         self._manual_until = 0.0
@@ -253,6 +256,10 @@ class PerceptionPipeline:
             if speaker not in {"matched", "unverified"}:
                 outcome = speaker
                 return
+            playing = self._interruptible_reply
+            if playing is not None and speaker != "matched":
+                outcome = "unverified"
+                return
             try:
                 transcript = self._stt.recognize(samples, sample_rate=self._audio_sample_rate)
                 text = (transcript or "").strip()
@@ -265,10 +272,14 @@ class PerceptionPipeline:
                 return
             if not self._asr.accept_transcript(
                 session_id, text, follow_up=follow_up,
-                verified_speech=self._respond_to_verified_speech and speaker == "matched",
+                verified_speech=(
+                    self._respond_to_verified_speech or playing is not None
+                ) and speaker == "matched",
             ):
                 outcome = "not_addressed"
                 return
+            if playing is not None and self._interruptible_reply is playing:
+                self._bus.publish(Topics.VOICE_INTERRUPT, {"reply_id": playing.get("reply_id")})
             self._bus.publish(Topics.USER_UTTERANCE, {
                 "text": text,
                 "duration_s": round(len(samples) / self._audio_sample_rate, 2),
@@ -518,7 +529,7 @@ class PerceptionPipeline:
             action = payload.get("action", "status")
             if action == "status":
                 return vp.status()
-            if self._asr.state == "tts":
+            if self._asr.state == "tts" or self._interruptible_reply is not None:
                 return {"error": "请等 Yuki 说完再操作"}
             was_idle = vp.mode == "idle"
             if was_idle:
@@ -536,6 +547,8 @@ class PerceptionPipeline:
     def on_awake(self, topic: str, payload: dict) -> None:
         with self._asr_lock:
             if self._voiceprint and self._voiceprint.mode != "idle":
+                return
+            if self._interruptible_reply is not None:
                 return
             if payload.get("source") == "hotkey" and self._asr.state != "tts":
                 self._manual_until = self._clock() + 10
@@ -582,10 +595,17 @@ class PerceptionPipeline:
             if self._voiceprint and self._voiceprint.mode != "idle":
                 self._voiceprint.stop()
                 self._asr.restart(self._resume_voice)
-            self._asr.enter_tts()
+            allowed = bool(
+                self._verified_interruption and self._voiceprint
+                and self._voiceprint.status()["enrolled"] and not self._voiceprint.broken
+            )
+            self._interruptible_reply = payload if allowed else None
+            self._asr.enter_tts(allow_interruption=allowed)
 
     def on_tts_finished(self, topic: str, payload: dict) -> None:
-        self._asr.exit_tts()
+        with self._asr_lock:
+            self._interruptible_reply = None
+            self._asr.exit_tts()
 
     def check_asr_due(self) -> bool:
         with self._asr_lock:
@@ -647,7 +667,7 @@ class PerceptionPipeline:
         return self._stt
 
     @property
-    def speech_buffer(self) -> SpeechBuffer:
+    def speech_buffer(self) -> SpeechSegmenter:
         return self._asr.speech_buffer
 
     def current_text(self) -> dict:
@@ -713,6 +733,9 @@ class PerceptionPipeline:
         if self._deep_worker is not None:
             self._deep_worker.close()
         self._asr.cancel()
+        close_buffer = getattr(self.speech_buffer, "close", None)
+        if callable(close_buffer):
+            close_buffer()
         self._stt_preview_worker.close()
         self._stt_worker.close()
 
@@ -774,6 +797,7 @@ def build_pipeline(
     voiceprint: Voiceprint | None = None,
     continuous_listening: bool = False,
     respond_to_verified_speech: bool = False,
+    verified_interruption: bool = False,
     listen_timeout_s: float = 10.0,
     listen_window_s: float = 5.0,
     pre_roll_s: float = 1.2,
@@ -786,6 +810,7 @@ def build_pipeline(
         stt=stt or SpeechRecognizer(),
         voiceprint=voiceprint,
         respond_to_verified_speech=respond_to_verified_speech,
+        verified_interruption=verified_interruption,
         frame_client=frame_client or FrameClient(bus),
         bus=bus,
         speech_buffer=speech_buffer,

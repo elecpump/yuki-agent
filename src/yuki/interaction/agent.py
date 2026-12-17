@@ -66,15 +66,18 @@ class InteractionAgent(ProcessAgent):
         if tts is None and tts_model is None:
             raise ValueError("InteractionAgent requires tts or tts_model")
         self._hotkeys = hotkeys or HotkeyManager()
-        self._tts = tts or TtsController(
-            tts_model,
-            AudioPlayer(
-                sample_rate=NATIVE_SAMPLE_RATES[config.tts.backend],
-                chunk_size=config.tts.chunk_size,
-            ),
-            self.bus,
-            transition_grace_s=config.agent_loop.transition_grace_s,
-        )
+        if tts is None:
+            rate = NATIVE_SAMPLE_RATES[config.tts.backend]
+            player = AudioPlayer(sample_rate=rate, chunk_size=config.tts.chunk_size)
+            if config.voice.backend == "livekit":
+                from yuki.voice.playback import LiveKitPlayer
+
+                player = LiveKitPlayer(player, rate)
+            tts = TtsController(
+                tts_model, player, self.bus,
+                transition_grace_s=config.agent_loop.transition_grace_s,
+            )
+        self._tts = tts
         self._focus_manager = focus_manager or FocusManager()
         self._volume_controller = volume_controller or VolumeController()
 
@@ -117,6 +120,11 @@ class InteractionAgent(ProcessAgent):
                 self._speak(text, emotion=(reply or {}).get("emotion", "neutral"))
 
         self.bus.subscribe(Topics.REPLY, on_reply)
+        if self.config.voice.backend == "livekit" and self.config.voice.verified_interruption:
+            self.bus.subscribe(
+                Topics.VOICE_INTERRUPT,
+                lambda topic, payload: self._tts.interrupt(payload.get("reply_id")),
+            )
         self._hotkeys.register("trigger", trigger_call)
         warmup = getattr(self._tts, "warmup", None)
         if callable(warmup):

@@ -4,7 +4,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 
-from yuki.cognition.speech_buffer import SpeechBuffer
+from yuki.cognition.speech_buffer import SpeechBuffer, SpeechSegmenter
 from yuki.logger import get_logger
 
 logger = get_logger("yuki.cognition.asr_session")
@@ -35,7 +35,7 @@ class AsrSession:
         pre_roll_s: float = 1.2,
         audio_frame_ms: int = 20,
         clock: Callable[[], float] = time.monotonic,
-        speech_buffer: SpeechBuffer | None = None,
+        speech_buffer: SpeechSegmenter | None = None,
         on_utterance=None,
         on_partial_audio=None,
         on_partial_text: Callable[[int, str], None] | None = None,
@@ -50,7 +50,7 @@ class AsrSession:
                 self._speech_buffer.on_utterance = on_utterance
             except Exception:
                 logger.warning("speech buffer utterance rewire failed", exc_info=True)
-        if isinstance(self._speech_buffer, SpeechBuffer):
+        if hasattr(self._speech_buffer, "on_partial"):
             self._speech_buffer.on_partial = on_partial_audio
         self._on_partial_text = on_partial_text
         self._partial_revision = 0
@@ -80,7 +80,7 @@ class AsrSession:
         return self._session_id
 
     @property
-    def speech_buffer(self) -> SpeechBuffer:
+    def speech_buffer(self) -> SpeechSegmenter:
         return self._speech_buffer
 
     def snapshot(self) -> dict:
@@ -258,8 +258,8 @@ class AsrSession:
             self._current_timeout_s = self._listen_timeout_s
             self._speech_buffer.reset()
 
-    def enter_tts(self) -> None:
-        """Pause recognition and discard microphone history while TTS is audible."""
+    def enter_tts(self, *, allow_interruption: bool = False) -> None:
+        """Discard mic history and optionally start a fresh verified listening session."""
         with self._lock:
             if self._state == "tts":
                 return
@@ -271,11 +271,17 @@ class AsrSession:
             self._current_timeout_s = self._listen_timeout_s
             self._pre_roll.clear()
             self._speech_buffer.reset()
+            if allow_interruption and self._armed and self._continuous:
+                self._state = "idle"
+                self.begin(automatic=True)
 
     def exit_tts(self) -> None:
         """Resume continuous listening in a fresh session unless cancelled."""
         with self._lock:
             if self._state != "tts":
+                if self._armed and self._listening and self._clock() < self._reply_deadline:
+                    self._open_until = self._clock() + self._listen_window_s
+                    self._reply_deadline = 0.0
                 return
             self._generation += 1
             self._session_id = None

@@ -14,6 +14,23 @@ def _wait_sub(t=0.1):
     time.sleep(t)
 
 
+def test_dealer_wakes_for_concurrent_responses_and_closes():
+    from concurrent.futures import ThreadPoolExecutor
+
+    hub, node = _hub_node(6024)
+    try:
+        node.respond("echo", lambda payload: payload)
+        _wait_sub()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda i: node.request("echo", {"i": i}), range(40)))
+        assert results == [{"i": i} for i in range(40)]
+        assert node.error_count == node.dropped_count == 0
+    finally:
+        node.close()
+        hub.close()
+    assert node._wake_read.fileno() == node._wake_write.fileno() == -1
+
+
 def test_publish_subscribe_roundtrip():
     hub, node = _hub_node(6001)
     received = threading.Event()

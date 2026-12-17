@@ -64,6 +64,7 @@ class TtsController:
         self._transition_grace_s = max(0.0, float(transition_grace_s))
         self._condition = threading.Condition(threading.RLock())
         self._generation = 0
+        self._interrupted_ids: deque[str] = deque(maxlen=32)
         self._pending: _SpeechJob | None = None
         self._processing_job: _SpeechJob | None = None
         self._active_job: _SpeechJob | None = None
@@ -122,7 +123,7 @@ class TtsController:
         stop_active = False
         grace_job: _SpeechJob | None = None
         with self._condition:
-            if self._stopping:
+            if self._stopping or reply_id in self._interrupted_ids:
                 return
             if streaming:
                 for job in (self._pending, self._processing_job):
@@ -225,6 +226,22 @@ class TtsController:
             self._cancel_model()
             self._player.stop()
 
+    def interrupt(self, reply_id: str | None) -> None:
+        """Stop only the audible reply and ignore any of its late segments."""
+        with self._condition:
+            job = self._active_job
+            if job is None or job.reply_id != reply_id:
+                return
+            if reply_id:
+                self._interrupted_ids.append(reply_id)
+                if self._pending and self._pending.reply_id == reply_id:
+                    self._pending.cancelled.set()
+                    self._pending = None
+            job.cancelled.set()
+            self._condition.notify_all()
+        self._cancel_model()
+        self._player.stop()
+
     def stop(self) -> None:
         should_cancel = False
         with self._condition:
@@ -315,14 +332,18 @@ class TtsController:
     def _sentences(self, job: _SpeechJob):
         assert job.parts is not None
         part = job.text
+        first = True
         while True:
-            # Let the model plan intonation across sentences. Wait at most once
-            # per group, then drain whatever arrived during the previous inference.
+            # Start a complete first sentence immediately. Give tiny interjections
+            # and unfinished clauses a brief chance to join the next delta.
             with self._condition:
                 if len(part) <= 24 and not job.parts:
-                    self._condition.wait_for(
-                        lambda: job.parts or not self._is_current(job), timeout=0.45
-                    )
+                    complete = len(part) > 3 and part.endswith(("。", "！", "？", ".", "!", "?"))
+                    if not first or not complete:
+                        self._condition.wait_for(
+                            lambda: job.parts or not self._is_current(job),
+                            timeout=0.08 if first else 0.45,
+                        )
                 if not self._is_current(job):
                     return
                 while job.parts and job.parts[0]:
@@ -331,6 +352,7 @@ class TtsController:
                     if len(part) + len(space) + len(following) > 60:
                         break
                     part += space + job.parts.popleft()
+            first = False
             yield part
             with self._condition:
                 ready = self._condition.wait_for(
