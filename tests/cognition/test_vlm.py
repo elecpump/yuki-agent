@@ -1,10 +1,10 @@
-import pytest
 import types
 
-from yuki.cognition.context_cache import ContextCache
-from yuki.cognition.vlm import VisualUnderstander
+import pytest
 
 from tests.fakes import RecordingCallTracker
+from yuki.cognition.context_cache import ContextCache
+from yuki.cognition.vlm import VisualUnderstander
 
 
 def test_context_cache_hit_and_miss():
@@ -247,5 +247,56 @@ def test_question_prompt_formats_literal_json_without_degrading():
     result = vlm.understand_for_question(None, "这页讲什么")
 
     assert result["can_answer"] is True
-    assert '"topic"' in prompts[0]
+    assert '"can_answer"' in prompts[0]
+    assert '"summary"' in prompts[0]
+    assert '"key_points"' not in prompts[0]
     assert "这页讲什么" in prompts[0]
+
+
+def test_managed_warmup_runs_one_synthetic_prefill_and_decode(monkeypatch):
+    vlm = VisualUnderstander(model=object(), processor=object(), warmup_inference=True)
+    calls = []
+
+    def generate(image, prompt, *, max_new_tokens):
+        calls.append((image.size, max_new_tokens))
+        return "unused"
+
+    monkeypatch.setattr(vlm, "_generate", generate)
+    vlm.load()
+    vlm.load()
+    assert calls == [((448, 256), 2)]
+
+
+def test_warmup_failure_releases_model_and_enters_backoff(monkeypatch):
+    vlm = VisualUnderstander(model=object(), processor=object(), warmup_inference=True)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("warmup")
+
+    monkeypatch.setattr(vlm, "_generate", fail)
+    with pytest.raises(RuntimeError, match="warmup"):
+        vlm.load()
+    assert vlm._model is None and vlm._processor is None
+    assert not vlm.health()["loaded"]
+    assert not vlm._gate.can_load()
+
+
+def test_vlm_budgets_preserve_source_and_invalid_outputs_are_not_cached(monkeypatch):
+    from PIL import Image
+
+    vlm = VisualUnderstander(model=object(), processor=object())
+    calls = []
+    responses = iter(['{"topic":"t","summary":"s"}', '{"can_answer":',
+                      '{"can_answer":true,"summary":"42"}'])
+
+    def generate(image, prompt, *, max_new_tokens):
+        calls.append((image.size, max_new_tokens))
+        return next(responses)
+
+    monkeypatch.setattr(vlm, "_generate", generate)
+    image = Image.new("RGB", (2560, 1440))
+    assert vlm.understand(image)["topic"] == "t"
+    assert vlm.understand_for_question(image, "数字", "key")["degraded"]
+    assert vlm.understand_for_question(image, "数字", "key")["summary"] == "42"
+    assert image.size == (2560, 1440)
+    assert calls == [((896, 504), 96), ((1536, 864), 144), ((1536, 864), 144)]

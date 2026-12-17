@@ -50,7 +50,7 @@ def test_warmup_runs_detection_with_a_synthetic_screenshot(monkeypatch, tmp_path
 
     assert detector.warmup() is None
 
-    detect.assert_called_once()
+    assert detect.call_count == 2
     screenshot = detect.call_args.args[0]
     assert screenshot.mode == "RGB"
     assert screenshot.size == (640, 360)

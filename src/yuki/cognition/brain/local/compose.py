@@ -182,6 +182,8 @@ class LocalComposer:
             {"role": "system", "content": self._system},
             {"role": "user", "content": ""},
         ]
+        if prompt := getattr(snapshot, "skill_prompt", ""):
+            messages[0]["content"] += "\n\n" + prompt
         available = budget.remaining_chars(messages)
         if available <= len("用户："):
             return None

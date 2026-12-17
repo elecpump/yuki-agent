@@ -28,6 +28,7 @@ from yuki.cognition.desktop_intent import requests_screen
 from yuki.cognition.web_intent import requests_web, web_followup
 from yuki.cognition.l2.chat import CloudError, DesktopAnalysisUnavailable
 from yuki.cognition.l2.failure import L2_UNAVAILABLE_NOTICE, LOOP_HINTS, cloud_failure_hint
+from yuki.extensions.turn import SkillTurn
 from yuki.logger import get_decision_logger, get_logger
 from yuki.topics import Topics
 
@@ -154,12 +155,17 @@ class DecisionHub:
             soul_store=soul_store,
             companion=companion,
             enabled=proactive_enabled,
+            quiet_scene=self._quiet_scene,
             tick_s=proactive_tick_s,
             activity_suppress_s=activity_suppress_s,
             dedup_min_interval_s=dedup_min_interval_s,
             silent_hold_s=silent_hold_s,
             clock=clock,
         )
+
+    def _quiet_scene(self) -> bool:
+        skills = getattr(self._registry, "skills", None)
+        return bool(skills and skills.scene_status()["quiet"])
 
     def on_situation_update(self, topic: str, payload: dict) -> None:
         selected = self._select_situation(payload)
@@ -268,7 +274,10 @@ class DecisionHub:
     ) -> dict:
         if trigger == TriggerKind.UTTERANCE:
             self._note_utterance()
-            desktop_analysis = desktop_analysis or requests_screen(text)
+            if not desktop_analysis and requests_screen(text):
+                skills = getattr(self._registry, "skills", None)
+                explicit = skills.select(text) if skills and text.lstrip().startswith("/") else None
+                desktop_analysis = explicit is None
         result = self._run_turn(
             trigger,
             text,
@@ -454,6 +463,10 @@ class DecisionHub:
             )
         if snapshot is None:
             snapshot = ContextSnapshot(situation=effective_situation)
+        skills = getattr(self._registry, "skills", None)
+        if skills and not desktop_analysis:
+            effective_situation = skills.current_context(effective_situation)
+            snapshot = replace(snapshot, situation=effective_situation)
         return user_turn_id, snapshot, effective_situation
 
     def _finish_turn(
@@ -633,10 +646,28 @@ class DecisionHub:
         else:
             self._web_query = ""
             self._web_until = 0.0
-        if continuing or requests_web(text):
+        use_web = continuing or requests_web(text)
+        if use_web:
             self._web_until = self._clock() + 180
             if decision is not None:
                 decision = replace(decision, route=GateRoute.CLOUD)
+        skills = getattr(self._registry, "skills", None)
+        skill = skills.select(text, snapshot.situation, allow_scene=not use_web) if skills else None
+        if skill and skill.backend == "local" and decision is None:
+            return self._result(
+                "这个技能需要启用本地对话模型。", True,
+                reason="local_skill_unavailable", route=GateRoute.LOCAL,
+            )
+        if skill and decision is not None:
+            if skill.requires_tools or skill.backend == "cloud":
+                decision = replace(decision, route=GateRoute.CLOUD)
+            elif (skill.backend == "local" or decision.route == GateRoute.LOCAL
+                  or self._bridge is None):
+                turn = SkillTurn(skills, skill, float("inf"))
+                turn.prepare(text)
+                snapshot = replace(snapshot, skill_prompt=turn.instructions,
+                                   local_skill_only=skill.backend == "local")
+                decision = replace(decision, route=GateRoute.LOCAL)
         if decision is None:
             return self._cloud_or_notice(
                 text,
@@ -777,6 +808,11 @@ class DecisionHub:
         publish_reply: bool = True,
         stream: _ChatStream | VoiceStream | None = None,
     ) -> dict:
+        if snapshot.local_skill_only:
+            return self._result(
+                "本地模型没能完成这个技能，请检查模型状态后重试。", True,
+                reason="local_skill_failed", route=GateRoute.LOCAL,
+            )
         cloud = self._call_cloud(text, snapshot, publish_reply=publish_reply, stream=stream)
         if cloud["interrupted"]:
             return self._result(

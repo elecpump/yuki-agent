@@ -42,9 +42,12 @@ def test_queued_operation_can_be_cancelled():
 
     store = ModelOperationStore(wait_for_release)
     try:
-        first = store.submit(idempotency_key="first", action="load", model="a")
+        first = store.submit(
+            idempotency_key="first", action="load", model="a", reason="startup_warmup"
+        )
         _wait_for_state(store, first["operation_id"], "running")
         second = store.submit(idempotency_key="second", action="load", model="b")
+        assert store.snapshot()["startup"] == {"a": "running"}
         cancelled = store.cancel(second["operation_id"])
         assert cancelled == {"cancel_requested": True, "state": "cancelled"}
         assert store.status(second["operation_id"])["state"] == "cancelled"

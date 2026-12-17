@@ -12,7 +12,6 @@ from yuki.model_worker.controller import (
     ModelReadinessState,
 )
 
-
 _LEGACY_STATES = {
     ModelReadinessState.DISABLED: "not_loaded",
     ModelReadinessState.UNLOADED: "not_loaded",
@@ -56,6 +55,7 @@ class ModelManager:
         self._clock = clock
         self._controllers: dict[str, ModelController] = {}
         self._management_lock = threading.RLock()
+        self._metadata_lock = threading.Lock()
         self._latencies: dict[str, list[float]] = {}
         self._tracking = threading.local()
         self._cache_lock = threading.Lock()
@@ -72,7 +72,7 @@ class ModelManager:
         self._maintenance_thread: threading.Thread | None = None
 
     def register(self, spec: ManagedModelSpec) -> None:
-        with self._management_lock:
+        with self._management_lock, self._metadata_lock:
             if spec.name in self._controllers:
                 raise ValueError(f"model already registered: {spec.name}")
             missing = [name for name in spec.dependencies if name not in self._controllers]
@@ -82,7 +82,8 @@ class ModelManager:
             self._validate_acyclic()
 
     def names(self) -> list[str]:
-        with self._management_lock:
+        # Keep health probes responsive while a loader holds the management lock.
+        with self._metadata_lock:
             return list(self._controllers)
 
     def load(self, model: str) -> Any:
@@ -141,7 +142,7 @@ class ModelManager:
             self.record_success(model)
         finally:
             elapsed = (time.perf_counter() - started) * 1000.0
-            with self._management_lock:
+            with self._metadata_lock:
                 values = self._latencies.setdefault(model, [])
                 values.append(elapsed)
                 if len(values) > 256:
@@ -152,7 +153,7 @@ class ModelManager:
     def record_success(self, model: str, *, latency_ms: float | None = None) -> None:
         self._controller(model).record_success()
         if latency_ms is not None:
-            with self._management_lock:
+            with self._metadata_lock:
                 self._latencies.setdefault(model, []).append(latency_ms)
 
     def record_failure(
@@ -168,7 +169,7 @@ class ModelManager:
             retry_after=None,
         )
         if latency_ms is not None:
-            with self._management_lock:
+            with self._metadata_lock:
                 self._latencies.setdefault(model, []).append(latency_ms)
 
     def get_loaded_models(self) -> list[str]:
@@ -182,7 +183,8 @@ class ModelManager:
         controller = self._controller(model)
         detail = controller.snapshot()
         runtime_state = ModelReadinessState(detail["runtime_state"])
-        latencies = list(self._latencies.get(model, ()))
+        with self._metadata_lock:
+            latencies = list(self._latencies.get(model, ()))
         with self._cache_lock:
             runtime_health = dict(self._model_health_cache.get(model, {}))
         degraded = runtime_state in {
@@ -331,10 +333,15 @@ class ModelManager:
         attempts = 0
         while True:
             try:
-                self.load(model)
-                with self.lease(model) as handle:
-                    with self.track_call(model):
-                        return callback(handle)
+                # An unrelated cold load can hold the management lock for tens of seconds.
+                # Lease still checks readiness and pins the handle atomically against unload.
+                controller = self._controller(model)
+                if controller.spec.dependencies or controller.snapshot()["runtime_state"] not in {
+                    "ready", "degraded",
+                }:
+                    self.load(model)
+                with self.lease(model) as handle, self.track_call(model):
+                    return callback(handle)
             except Exception as exc:
                 classification = self.classify_inference_error(exc)
                 if classification == "worker_fatal":
@@ -385,13 +392,14 @@ class ModelManager:
                     continue
 
     def _admit(self, model: str, *, exclude: set[str]) -> None:
-        estimate = self._controller(model).spec.estimated_vram_mb
+        spec = self._controller(model).spec
+        estimate = spec.estimated_vram_mb
         free = self._free_vram_mb()
         if estimate <= 0 or free is None:
             return
         target = estimate + self._vram_safety_margin_mb + self._vram_hysteresis_mb
         while free < target:
-            candidate = self._eviction_candidate(exclude=exclude)
+            candidate = self._eviction_candidate(exclude=exclude, max_priority=spec.priority)
             if candidate is None:
                 raise InsufficientVramError("insufficient_vram")
             self._controller(candidate).unload(timeout_s=self._drain_timeout_s)
@@ -404,11 +412,14 @@ class ModelManager:
         *,
         exclude: set[str],
         emergency: bool = False,
+        max_priority: int | None = None,
     ) -> str | None:
         now = self._clock()
         candidates = []
         for name, controller in self._controllers.items():
             if name in exclude:
+                continue
+            if max_priority is not None and controller.spec.priority > max_priority:
                 continue
             detail = controller.snapshot()
             if detail["runtime_state"] not in {"ready", "degraded"}:
@@ -443,7 +454,7 @@ class ModelManager:
 
     def _refresh_health_cache(self) -> None:
         gpu = self._sample_gpu_health()
-        with self._management_lock:
+        with self._metadata_lock:
             controllers = list(self._controllers.items())
         model_health: dict[str, dict] = {}
         for name, controller in controllers:
@@ -503,7 +514,9 @@ class ModelManager:
         with self._management_lock:
             if self._gpu_monitor is not None:
                 self._gpu_monitor.empty_cache()
-            candidate = self._eviction_candidate(exclude={model}, emergency=True)
+            candidate = self._eviction_candidate(
+                exclude={model}, emergency=True, max_priority=self._controller(model).spec.priority,
+            )
             if candidate is not None:
                 self._controller(candidate).unload(timeout_s=self._drain_timeout_s)
 

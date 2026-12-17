@@ -1,7 +1,7 @@
 import threading
 import time
 from collections import deque
-from typing import Callable
+from collections.abc import Callable
 
 from yuki.topics import Topics
 
@@ -63,7 +63,12 @@ class StableContentObservation:
             return
         with self._lock:
             if not self._pending:
-                return
+                if not frame.get("visual_change") or frame.get("hwnd") != self._last_focus.get("hwnd"):
+                    return
+                self._pending.append({
+                    "focus": dict(self._last_focus), "reason": "visual_change",
+                    "since": self._clock() - self._dwell_s,
+                })
             self._pending[0]["frame"] = dict(frame)
             event = self._pop_ready_locked()
             if event is None and self._dwell_s > 0:

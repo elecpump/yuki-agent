@@ -1,4 +1,3 @@
-import base64
 import io
 import sys
 import types
@@ -6,14 +5,13 @@ import types
 import numpy as np
 from PIL import Image
 
+from tests.fakes import FakeBus
 from yuki.perception.capture import (
     FrameStrategy,
     WgcCapture,
     make_frame_service,
 )
 from yuki.perception.scroll import ScrollIdleDetector
-
-from tests.fakes import FakeBus
 
 
 class FakeCapture:
@@ -160,6 +158,19 @@ def test_wgc_frame_to_png_from_frame_buffer():
     png = capture._frame_to_png(FakeNativeFrame(frame_buffer))
     img = Image.open(io.BytesIO(png))
     assert img.size == (64, 48)
+    assert img.getpixel((0, 0)) == (0, 0, 255)
+
+
+def test_bgra_capture_converts_color_and_skips_row_padding():
+    capture = WgcCapture(window_hwnd=1234)
+    for stride in (2, 4):
+        buffer = np.zeros((2, stride, 4), dtype=np.uint8)
+        buffer[:, 0] = (10, 20, 230, 255)
+        buffer[:, 1] = (255, 15, 10, 255)
+        png = capture._frame_to_png(FakeNativeFrame(buffer[:, :2]))
+        with Image.open(io.BytesIO(png)) as image:
+            assert image.getpixel((0, 1)) == (230, 20, 10)
+            assert image.getpixel((1, 1)) == (10, 15, 255)
 
 
 def test_wgc_start_wires_frame_and_closed_handlers(monkeypatch):
@@ -186,6 +197,7 @@ def test_wgc_start_wires_frame_and_closed_handlers(monkeypatch):
     native = capture._capture
     assert isinstance(native, FakeWindowsCapture)
     assert native.started_free_threaded is True
+    assert native.kwargs["draw_border"] is False
     assert callable(native.frame_handler)
     assert callable(native.closed_handler)
 
@@ -226,6 +238,7 @@ def test_wgc_update_window_restarts_running_capture(monkeypatch):
     capture.update_window(2002)
 
     assert [native.kwargs["window_hwnd"] for native in created] == [1001, 2002]
+    assert all(native.kwargs["draw_border"] is False for native in created)
     assert created[0].closed is True
     assert created[1].started_free_threaded is True
     assert capture.window_hwnd == 2002
@@ -316,6 +329,7 @@ def test_capture_throttles_before_png_encoding(monkeypatch):
 def test_snapshot_capture_only_runs_after_settling_or_explicit_request(monkeypatch):
     import threading
     import time
+
     from yuki.perception import capture as mod
 
     calls = []
@@ -327,7 +341,7 @@ def test_snapshot_capture_only_runs_after_settling_or_explicit_request(monkeypat
 
         def start(self):
             calls.append(self.hwnd)
-            self.on_frame(b"png", dict(width=1, height=1, ts=time.time(), hwnd=self.hwnd))
+            self.on_frame(b"png", {"width": 1, "height": 1, "ts": time.time(), "hwnd": self.hwnd})
 
         def stop(self):
             stopped.set()
@@ -353,3 +367,76 @@ def test_snapshot_capture_only_runs_after_settling_or_explicit_request(monkeypat
         cap.stop()
     time.sleep(0.1)
     assert calls == [2, 2]
+
+
+def test_dynamic_capture_deduplicates_before_encoding_and_clears_history(monkeypatch):
+    import io
+    import time
+
+    from PIL import Image
+
+    from tests.fakes import FakeBus as EventBus
+    from yuki.perception import capture as mod
+    from yuki.perception.observation import StableContentObservation
+
+    encoded = []
+    color = "black"
+
+    class Native:
+        accept_image = None
+
+        def __init__(self, hwnd):
+            self.hwnd = hwnd
+
+        def start(self):
+            image = Image.new("RGB", (160, 90), color)
+            out = io.BytesIO()
+            if not self.accept_image or self.accept_image(image):
+                image.save(out, format="PNG")
+                encoded.append(color)
+            self.on_frame(out.getvalue(), {
+                "width": 160, "height": 90, "ts": time.time(), "hwnd": self.hwnd,
+            })
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(mod, "WgcCapture", Native)
+    cap = mod.SnapshotCapture(0, dwell_s=60)
+    bus = EventBus()
+    observation = StableContentObservation(bus, dwell_s=0)
+    make_frame_service(bus, cap, FakeStrategy(True), on_frame_stored=observation.on_frame_stored)
+    cap.start()
+    try:
+        cap.update_window(1, interval=60)
+        observation.on_focus_changed({"hwnd": 1})
+        cap.snapshot(cap._generation)
+        assert cap.snapshot(cap._generation, periodic=True) == {}
+        assert encoded == ["black"]
+        color = "white"
+        assert cap.snapshot(cap._generation, periodic=True)["frame_id"] == 2
+        assert bus.published[-1][1]["reason"] == "visual_change"
+        assert "previous_png" in cap.snapshot(compare=True)
+        assert "previous_png" not in cap.snapshot()
+        cap.update_window(2, interval=60)
+        assert "previous_png" not in cap.snapshot(compare=True)
+    finally:
+        cap.stop()
+        observation.close()
+
+
+def test_scene_history_expires_and_detects_subtitle_changes(monkeypatch):
+    from PIL import Image
+
+    from yuki.perception import scenes
+
+    clock = [1.0]
+    monkeypatch.setattr(scenes.time, "monotonic", lambda: clock[0])
+    history = scenes.SceneHistory(0.06)
+    image = Image.new("RGB", (96, 54))
+    sample = scenes.signature(image)
+    history.add(sample, image)
+    image.paste("white", (8, 42, 88, 44))
+    assert scenes.changed(history.baseline(), scenes.signature(image), 0.06)
+    clock[0] += 31
+    assert history.baseline() is None

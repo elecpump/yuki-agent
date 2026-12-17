@@ -22,14 +22,32 @@ _EXCLUDE = re.compile(
 )
 
 
+def compare_recent_scene(text: str) -> bool:
+    return bool(re.search(
+        r"上一帧|前后画面|(?:刚才|刚刚|几秒前).{0,12}(?:发生|变化|区别|不同|对比|画面|相比)"
+        r"|(?:屏幕|画面).{0,8}(?:有何变化|有什么变化|和刚才|跟刚才)"
+        r"|what just happened|previous frame", text, re.IGNORECASE,
+    ))
+
+
 def requests_screen(text: str) -> bool:
     compact = "".join(text.split())
     if _EXCLUDE.search(compact):
         return False
     if re.fullmatch(r"(?:电脑)?(?:桌面|屏幕)是什么[？?。]*", compact):
         return False
+    if re.search(
+        rf"{_SURFACE}(?:上|里|中|的)*.{{0,12}}(?:按钮|控件|图标)(?:在哪|在哪里|的位置)", compact,
+    ):
+        return True
+    if compare_recent_scene(text) and re.search(
+        r"(?:屏幕|画面|当前窗口).{0,12}(?:什么|哪些|怎么|有何|了吗|吗[？?]?$)", compact,
+    ):
+        return True
     return bool(_INSPECT.search(compact))
 
 
 def current_screen_only(text: str) -> bool:
+    if compare_recent_scene(text) and not re.search(r"记忆|历史|上次", text):
+        return requests_screen(text)
     return requests_screen(text) and not re.search(r"之前|上次|刚才|以前|记忆|历史|对比", text)

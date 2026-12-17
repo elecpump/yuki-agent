@@ -1,3 +1,4 @@
+from yuki.extensions.skills import Skills
 from yuki.functions.tool_manager import (
     ArgumentValidationError,
     Cost,
@@ -15,7 +16,7 @@ from yuki.functions.tool_manager import (
 
 
 class FunctionRegistry(ToolManager):
-    pass
+    skills: Skills | None = None
 
 
 __all__ = [

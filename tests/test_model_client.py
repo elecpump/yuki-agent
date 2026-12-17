@@ -197,3 +197,16 @@ def test_memory_lookup_reserves_time_for_cloud_reply():
     assert [call[2] for call in bus.calls] == [1500, 15000]
     query, index = [call[1]["deadline_monotonic_s"] for call in bus.calls]
     assert index - query == pytest.approx(13.5, abs=0.1)
+
+
+def test_vlm_question_respects_workflow_deadline():
+    bus = FakeBus()
+    client = VlmClient(bus)
+    deadline = time.monotonic() + 1.0
+    client.understand_for_question(b"image", "?", deadline=deadline)
+    _, payload, timeout_ms = bus.calls[0]
+    assert 0 < timeout_ms <= 1000
+    assert payload["deadline_monotonic_s"] <= deadline
+    result = client.understand_for_question(b"image", "?", deadline=0)
+    assert result["reason"] == "inference_deadline_exceeded"
+    assert len(bus.calls) == 1

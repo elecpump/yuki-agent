@@ -59,7 +59,9 @@ def build_situation_update(
     clock: Callable[[], float] = time.time,
 ) -> dict:
     source_id = source_id_for(observation)
-    scroll_percent = observation.get("scroll_percent")
+    scroll_percent = context.get("scroll_percent")
+    if scroll_percent is None:
+        scroll_percent = observation.get("scroll_percent")
     frame_id = frame_id_for(observation, frame)
     if frame_id is None:
         raise ValueError("situation update requires frame_id")
@@ -85,7 +87,7 @@ def build_situation_update(
         "frame_ts": frame_ts,
         "frame_width": frame.get("width", observation.get("frame_width", 0)),
         "frame_height": frame.get("height", observation.get("frame_height", 0)),
-        "cache_key": cache_key_for(observation),
+        "cache_key": cache_key_for({**observation, "scroll_percent": scroll_percent}),
         "layer": layer,
         "confidence": confidence,
         "topic": context.get("topic", ""),
@@ -99,4 +101,8 @@ def build_situation_update(
     }
     if scroll_percent is not None:
         payload["scroll_percent"] = scroll_percent
+    if observation.get("hwnd") is not None:
+        payload["hwnd"] = observation["hwnd"]
+    if context.get("page_hint"):
+        payload["page_hint"] = context["page_hint"]
     return payload

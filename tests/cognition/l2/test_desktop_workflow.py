@@ -117,9 +117,9 @@ def test_desktop_chart_question_reads_vision_despite_high_confidence_text(can_an
 @pytest.mark.parametrize("captured_hwnd", [5, 6])
 @pytest.mark.parametrize(("question", "text"), [
     ("当前窗口的可交互区域是怎么布局的？", "Dashboard overview and account settings with reports."),
-    ("分析当前窗口", ""),
+    ("分析当前窗口的布局", ""),
 ])
-def test_desktop_uses_omniparser_for_layout_or_missing_text(captured_hwnd, question, text):
+def test_desktop_uses_omniparser_for_layout(captured_hwnd, question, text):
     registry = FunctionRegistry()
     vision_calls = []
     capture = {"hwnd": 5, "frame_id": 7, "frame_ts": 100.0}
@@ -409,3 +409,194 @@ def test_desktop_resumes_retryable_sources_instead_of_caching_no_evidence(tmp_pa
 
     assert answer == "这是基于证据的分析。"
     assert _sources(calls)["屏幕文字"]["text"] == "A recovered source has enough frame evidence"
+
+
+@pytest.mark.parametrize("question", ["看看当前画面发生了什么", "看看屏幕，角色穿的是什么衣服？"])
+def test_scene_question_needs_pixels_despite_long_menu_or_available_boxes(question):
+    registry = FunctionRegistry()
+
+    class Screen:
+        def current_text(self):
+            return {"text": "编辑 文件 搜索 选项 打开 帮助 扩展 设置 工具 文档 打开菜单" * 2}
+
+        def screen_elements(self):
+            pytest.fail("anonymous boxes cannot answer a scene question")
+
+        def understand_screen_deep(self, **kwargs):
+            return {"summary": "一件蓝色外套"}
+
+    register_perception_tools(registry, Screen(), screen_elements_enabled=True)
+    calls = []
+    workflow.run_desktop_workflow(
+        question, client=_model(calls), registry=registry, timeout_s=5, live_only=True,
+    )
+    assert _sources(calls)["视觉摘要"]["text"] == "一件蓝色外套"
+
+
+def test_desktop_attempt_reuses_pixels_across_tools_and_rejects_failed_refresh():
+    from tests.fakes import FakeBus
+    from yuki.cognition.frame_client import FrameClient
+    from yuki.cognition.pipeline import PerceptionPipeline
+    from yuki.functions.screen import active_observation
+
+    bus, registry, requests, seen = FakeBus(), FunctionRegistry(), [], []
+    frame = {"hwnd": 7, "frame_id": 1, "ts": 7.0, "png": b"test"}
+    bus.respond("frame", lambda payload: requests.append(payload) or dict(frame))
+    bus.respond("text", lambda payload: seen.append(payload["frame_id"]) or {"text": ""})
+
+    def detect(image):
+        seen.append(image["frame_id"])
+        return {"elements": [], "hwnd": 7}
+
+    pipeline = PerceptionPipeline(
+        None, None, FrameClient(bus), bus, screen_element_extractor=detect,
+        start_asr_watchdog=False,
+    )
+    register_perception_tools(registry, pipeline, screen_elements_enabled=True)
+    try:
+        for _ in range(2):
+            workflow.run_desktop_workflow(
+                "看看屏幕布局", client=_model([]), registry=registry, timeout_s=5, live_only=True,
+            )
+            frame.clear()
+        assert active_observation.get() is None
+        assert requests == [{"refresh": True}, {"refresh": True}]
+        assert seen == [1, 1]
+    finally:
+        pipeline.close()
+
+
+def test_layout_uses_text_inside_control_and_locates_unique_label():
+    from yuki.functions.screen import active_observation
+
+    registry = FunctionRegistry()
+
+    class Screen:
+        def current_text(self):
+            request = active_observation.get()
+            request.frame = {"width": 800, "height": 600}
+            request.lines = [{"text": "保存", "bbox": [25, 35, 35, 45], "confidence": 0.93}]
+            return {"text": "保存", "hwnd": 7, "frame_id": 1}
+
+        def screen_elements(self):
+            return {
+                "elements": [{"bbox": [20, 30, 40, 60]}], "width": 800, "height": 600,
+                "hwnd": 7, "frame_id": 1,
+            }
+
+        def understand_screen_deep(self, **kwargs):
+            assert "颜色" in kwargs["question"]
+            return {"can_answer": True, "summary": "左上角，蓝色", "hwnd": 7, "frame_id": 1}
+
+    register_perception_tools(registry, Screen(), screen_elements_enabled=True)
+    for question, expected in [("看看屏幕布局", "框内文字「保存」"), ("保存按钮在哪", "(25, 35, 35, 45)")]:
+        calls = []
+        workflow.run_desktop_workflow(
+            question, client=_model(calls), registry=registry, timeout_s=5, live_only=True,
+        )
+        assert expected in _sources(calls)["控件位置"]["text"]
+    calls = []
+    workflow.run_desktop_workflow(
+        "保存按钮在哪？什么颜色？", client=_model(calls), registry=registry, timeout_s=5, live_only=True,
+    )
+    assert "蓝色" in _sources(calls)["视觉摘要"]["text"]
+
+
+def test_concurrent_screen_requests_keep_their_own_frames():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from yuki.functions.screen import active_observation
+
+    registry = FunctionRegistry()
+    both_captured = Barrier(2, timeout=3)
+
+    class Screen:
+        def current_text(self):
+            request = active_observation.get()
+            request.frame = {"tag": request.question}
+            both_captured.wait()
+            return {"text": ""}
+
+        def understand_screen_deep(self, **kwargs):
+            return {"summary": active_observation.get().frame["tag"]}
+
+    register_perception_tools(registry, Screen())
+
+    def run(question):
+        calls = []
+        workflow.run_desktop_workflow(
+            question, client=_model(calls), registry=registry, timeout_s=5, live_only=True,
+        )
+        return _sources(calls)["视觉摘要"]["text"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        questions = ["图表 A", "图表 B"]
+        assert list(pool.map(run, questions)) == questions
+
+
+def test_recent_screen_question_does_not_invent_history_or_read_memory():
+    from yuki.cognition.desktop_intent import current_screen_only, requests_screen
+
+    question = "屏幕和刚才有什么变化？"
+    assert current_screen_only(question)
+    assert requests_screen("屏幕上保存按钮在哪？")
+    assert not requests_screen("不要看屏幕和刚才有什么变化")
+    assert not requests_screen("刚才发生了什么")
+    registry = FunctionRegistry()
+
+    @registry.tool("memory.query", description="test")
+    def memory(_):
+        pytest.fail("must not substitute memories for a previous frame")
+
+    @registry.tool("text.extract", description="test")
+    def screen(_):
+        return {"text": "a current window with text but no previous scene"}
+
+    calls = []
+    answer = workflow.run_desktop_workflow(
+        question, client=_model(calls), registry=registry, timeout_s=5, live_only=True,
+    )
+    assert "前后画面" in answer
+    assert not calls
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize("question", ["图表里哪天最高？", "哪一天的工单量最多？"])
+def test_semantic_question_only_runs_deferred_ocr_if_vision_failed(available, question):
+    from yuki.functions.screen import active_observation
+
+    registry = FunctionRegistry()
+    reads = []
+
+    class Screen:
+        def current_text(self):
+            observation = active_observation.get()
+            reads.append(observation.defer_ocr)
+            if observation.defer_ocr:
+                return {"text": "", "ocr_deferred": True}
+            return {"text": "周一 20 周二 30"}
+
+        def understand_screen_deep(self, **kwargs):
+            if available:
+                return {"can_answer": True, "summary": "周二"}
+            return {"degraded": True, "reason": "vlm_warming_up"}
+
+    register_perception_tools(registry, Screen())
+    calls = []
+    workflow.run_desktop_workflow(
+        question, client=_model(calls), registry=registry, timeout_s=5, live_only=True,
+    )
+    assert reads == ([True] if available else [True, False])
+    assert _sources(calls)["屏幕文字"]["text"] == ("" if available else "周一 20 周二 30")
+
+
+def test_rank_questions_keep_labeled_rows_but_check_detached_axis_values():
+    state = {
+        "utterance": "哪天工单最多？",
+        "screen": {"status": "可用", "text": "周一 35\n周二 80\n周三 45"},
+    }
+    assert not workflow._needs_vision(state)
+    state["screen"]["text"] = "100\n80\n75\n65\n周一\n周二\n周三"
+    assert workflow._needs_vision(state)
+    state["utterance"] = "页面标题是什么？"
+    assert not workflow._needs_vision(state)

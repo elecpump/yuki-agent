@@ -47,6 +47,25 @@ def _client(config=None, bus=None, local_model_control=None):
     return runtime, TestClient(create_gateway_app(runtime))
 
 
+def test_skill_management_and_command_redaction(tmp_path):
+    from yuki.extensions.skills import Skills
+    from yuki.functions.registry import FunctionRegistry
+
+    config = Config(extensions={
+        "state_file": str(tmp_path / "overrides.json"),
+        "servers": {"demo": {"command": "private-command", "tools": []}},
+    })
+    bus = FakeBus()
+    Skills(config.extensions, FunctionRegistry(), bus)
+    _, client = _client(config=config, bus=bus)
+    with client:
+        assert "private-command" not in client.get("/api/config").text
+        assert client.get("/api/skills").json()["skills"]
+        result = client.put("/api/skills", json={"name": "reading", "enabled": True})
+        assert any(s["enabled"] and s["name"] == "reading" for s in result.json()["skills"])
+        assert client.put("/api/skills", json={"name": "unknown"}).status_code == 400
+
+
 def test_gateway_health_aggregates_hub_and_heartbeats():
     bus = FakeBus()
     bus.respond(BUS_HEALTH_SERVICE, lambda payload: {"healthy": True, "process": "bus_server"})

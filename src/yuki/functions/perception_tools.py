@@ -3,7 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from yuki.functions.registry import FunctionRegistry, RateLimit
-from yuki.functions.screen import ScreenQueryPort
+from yuki.functions.screen import ScreenQueryPort, active_observation
 from yuki.perception.system_monitor import ForegroundProbe
 
 VISION_UNDERSTAND_LIMIT = RateLimit(max_calls=3, window_seconds=60.0)
@@ -33,7 +33,11 @@ def register_perception_tools(
             cost="light",
         )
         def _window_info(params=None):
-            result = probe.probe()
+            observation = active_observation.get()
+            result = (
+                observation.target if observation and observation.target is not None
+                else probe.probe()
+            )
             if result is None:
                 return {
                     "app": "",

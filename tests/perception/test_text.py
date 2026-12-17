@@ -77,7 +77,7 @@ def test_text_store_falls_back_when_frame_id_has_no_dom_match():
     assert result["text_id"] == dom["text_id"]
 
 
-def test_dom_fallback_preserves_original_capture_metadata():
+def test_dom_rejects_different_frame_even_in_same_window():
     store = TextStore()
     store.ingest({
         "text": "earlier DOM",
@@ -89,15 +89,13 @@ def test_dom_fallback_preserves_original_capture_metadata():
 
     result = provider.extract({"hwnd": 100, "frame_id": 8, "frame_ts": 101.25})
 
-    assert result["frame_id"] == 7
-    assert result["frame_ts"] == 100.25
-    assert result["hwnd"] == 100
+    assert result is None
 
 
-def test_ocr_reports_the_frame_it_processed_instead_of_the_request_frame(monkeypatch):
+def test_ocr_rejects_replaced_frame(monkeypatch):
     frames = FrameStore()
     requested = frames.store(png=b"old", width=1, height=1, ts=100.0, hwnd=7)
-    processed = frames.store(png=b"new", width=1, height=1, ts=102.0, hwnd=8)
+    frames.store(png=b"new", width=1, height=1, ts=102.0, hwnd=8)
     provider = OcrTextProvider(frames)
     monkeypatch.setattr(provider, "_recognize", lambda png: (png.decode("ascii"), 0.87))
     try:
@@ -111,13 +109,8 @@ def test_ocr_reports_the_frame_it_processed_instead_of_the_request_frame(monkeyp
     finally:
         provider._executor.shutdown()
 
-    assert evidence["text"] == "new"
-    assert evidence["frame_id"] == processed["frame_id"]
-    assert evidence["frame_ts"] == processed["ts"]
-    assert evidence["ts"] == processed["ts"]
-    assert evidence["hwnd"] == processed["hwnd"]
-    assert evidence["title"] == ""
-    assert evidence["confidence"] == 0.87
+    assert evidence["text"] == ""
+    assert evidence["reason"] == "frame_window_mismatch"
 
 
 @pytest.mark.parametrize("major_version", [2, 3])
@@ -146,7 +139,10 @@ def test_ocr_uses_cpu_and_paddle_recognition_scores(monkeypatch, major_version):
         def predict(self, image):
             assert list(image[0, 0]) == [30, 20, 10]
             recognized_images.append(image)
-            return [{"rec_texts": ["页面", "screen", ""], "rec_scores": [0.92, 0.86, 0.1]}]
+            return [{
+                "rec_texts": ["页面", "screen", ""], "rec_scores": [0.92, 0.86, 0.1],
+                "rec_polys": [[[0, 1], [2, 1], [2, 2], [0, 2]]],
+            }]
 
     paddleocr = SimpleNamespace(PaddleOCR=LegacyOCR if major_version == 2 else ModernOCR)
     monkeypatch.setitem(sys.modules, "paddleocr", paddleocr)
@@ -160,6 +156,8 @@ def test_ocr_uses_cpu_and_paddle_recognition_scores(monkeypatch, major_version):
     assert evidence["text"] == "页面\nscreen"
     assert evidence["confidence"] == pytest.approx(0.89)
     assert len(recognized_images) == 1
+    if major_version == 3:
+        assert evidence["lines"] == [{"bbox": [0, 1, 2, 2], "confidence": 0.92, "text": "页面"}]
     if major_version == 2:
         assert options["use_gpu"] is False
         assert options["lang"] == "ch"
@@ -244,10 +242,15 @@ def test_text_client_timeout_covers_provider_budgets():
 
     bus = SimpleNamespace(request=request)
     config = TextConfig(provider_timeout_ms=70, ocr_enabled=True, ocr_timeout_ms=450)
-    assert TextClient(bus, config=config).get_for_observation({})["timeout_ms"] == 630
-    assert TextClient(bus, config=TextConfig()).get_for_observation({})["timeout_ms"] == 200
+    assert TextClient(bus, config=config).get_for_observation({})["timeout_ms"] == 810
+    assert TextClient(bus, config=TextConfig()).get_for_observation({})["timeout_ms"] == 370
     explicit = TextClient(bus, timeout_ms=300, config=config)
     assert explicit.get_for_observation({})["timeout_ms"] == 300
+    request = {"reason": "tool_call"}
+    assert explicit.get_for_observation(request)["timeout_ms"] == 300
+    assert TextClient(bus, config=config).get_for_observation(request)["timeout_ms"] == 3860
+    request["deadline_monotonic_s"] = time.monotonic() - 1
+    assert explicit.get_for_observation(request)["reason"] == "text_timeout"
 
 
 def test_live_uia_does_not_claim_requested_frame_identity(monkeypatch):
@@ -356,8 +359,8 @@ def test_text_store_respects_ttl():
 def test_production_ocr_runs_off_process_and_closes_pool(monkeypatch):
     from unittest.mock import Mock
 
-    from yuki.perception import text
     from tests.fakes import FakeBus
+    from yuki.perception import text
 
     pool = Mock()
     pool.submit.return_value.result.return_value = ("hello", 0.95)
@@ -370,7 +373,94 @@ def test_production_ocr_runs_off_process_and_closes_pool(monkeypatch):
     try:
         result = chain.extract({}, {"png": b"frame", "frame_id": 1})
         assert result["text"] == "hello"
-        pool.submit.assert_called_once_with(text._recognize_in_worker, b"frame")
+        assert pool.submit.call_args_list[0].args == (text._warmup_worker_ocr,)
+        assert pool.submit.call_count == 2
+        pool.submit.assert_called_with(text._recognize_in_worker, b"frame")
     finally:
         chain.close()
     pool.shutdown.assert_called_once()
+
+
+def test_bound_dom_matches_viewport_or_whole_page_and_never_crosses_windows():
+    store = TextStore()
+    store.ingest({
+        "hwnd": 11, "document_id": "a", "title": "Guide", "viewport": "middle",
+        "text": "top middle bottom", "url": "https://example.org", "scroll_percent": 55,
+    })
+    provider = StoredDomTextProvider(store, ttl_s=2)
+    target = {"hwnd": 11, "title": "Guide - Google Chrome", "frame_id": 9}
+    assert provider.extract(target)["text"] == "middle"
+    assert provider.extract({**target, "whole_page": True})["text"] == "top middle bottom"
+    assert provider.extract({**target, "hwnd": 12}) is None
+    assert provider.extract({**target, "title": "Other"}) is None
+    assert "frame_id" not in provider.extract(target)
+
+
+def test_expired_browser_snapshot_is_refreshed():
+    store = TextStore()
+    store.ingest({"hwnd": 5, "document_id": "doc", "text": "old", "ts": time.time() - 10})
+
+    def request(topic, payload):
+        assert topic == "event/perception/dom_refresh"
+        store.ingest({**payload, "text": "new"})
+
+    provider = StoredDomTextProvider(store, ttl_s=1, request=request, refresh_timeout_ms=500)
+    assert provider.extract({"hwnd": 5, "app": "chrome"})["text"] == "new"
+
+
+def test_menu_text_does_not_block_ocr():
+    menu = Provider({"source": "uia", "text": "文件 编辑 查找 查看 选择 帮助 扩展 程序 窗口 工具 搜索 收藏夹"})
+    menu.name = "uia"
+    fallback = Provider({"source": "ocr", "text": "Traceback: missing dependency"})
+    chain = TextExtractorChain(config=TextConfig(), providers=[menu, fallback])
+    try:
+        assert chain.extract({})["source"] == "ocr"
+    finally:
+        chain.close()
+
+
+def test_uia_coordinates_are_relative_and_private_fields_are_skipped(monkeypatch):
+    def control(name, left, top, *, private=False):
+        return SimpleNamespace(
+            Name=name, GetChildren=list, ControlTypeName="ButtonControl", IsPassword=private,
+            BoundingRectangle=SimpleNamespace(left=left, top=top, right=left + 80, bottom=top + 24),
+        )
+
+    root = control("Editor", 300, 100)
+    root.GetChildren = lambda: [control("Save", 320, 110), control("secret", 400, 110, private=True)]
+    monkeypatch.setitem(sys.modules, "uiautomation", SimpleNamespace(ControlFromHandle=lambda _: root))
+    evidence = UiaTextProvider().extract({"hwnd": 1, "locate_control": True})
+    assert evidence["text"] == "Editor\nSave"
+    assert evidence["lines"] == [{
+        "text": "Save", "bbox": [20, 10, 100, 34], "role": "ButtonControl", "confidence": 1.0,
+    }]
+
+
+def test_ocr_reuse_is_scoped_to_pixels_window_and_region(monkeypatch):
+    buffer = io.BytesIO()
+    Image.new("RGB", (300, 180)).save(buffer, format="PNG")
+    frame = {"frame_id": 1, "hwnd": 8, "ts": 1, "png": buffer.getvalue()}
+    provider = OcrTextProvider(FrameStore(), timeout_ms=1000)
+    calls = []
+
+    def recognize(png):
+        with Image.open(io.BytesIO(png)) as image:
+            calls.append(image.size)
+        return "ABC", 0.9, [{"text": "ABC", "confidence": 0.9, "bbox": [2, 4, 6, 8]}]
+
+    monkeypatch.setattr(provider, "_recognize", recognize)
+    chain = TextExtractorChain(config=TextConfig(), providers=[provider])
+    try:
+        assert chain.extract({"defer_ocr": True}, frame)["ocr_deferred"] is True
+        assert calls == []
+        corner = {"ocr_corner": "右下角"}
+        assert chain.extract(corner, frame)["lines"][0]["bbox"] == [152, 124, 156, 128]
+        frame.update(frame_id=2, ts=2)
+        hit = chain.extract(corner, frame)
+        assert hit["frame_id"] == 2 and hit["frame_ts"] == 2
+        assert hit["lines"][0]["bbox"] == [152, 124, 156, 128]
+        chain.extract({}, frame)
+        chain.extract({}, {**frame, "hwnd": 9})
+        assert calls == [(150, 60), (300, 180), (300, 180)]
+    finally:
+        chain.close()

@@ -19,7 +19,6 @@ from yuki.model_worker.operations import ModelOperationFailure, ModelOperationSt
 from yuki.model_worker.scheduler import InferenceDeadlineExceededError, ModelInferenceScheduler
 from yuki.runtime_bus import RuntimeBusProtocol
 
-
 ALLOWED_ACTIONS = {"load", "unload", "reload", "preflight", "relieve_memory_pressure"}
 
 
@@ -502,10 +501,17 @@ def register_inference_services(
         try:
             if deadline is not None and time.monotonic() >= deadline:
                 raise InferenceDeadlineExceededError()
+            if manager.get_model_health("vlm")["runtime_state"] == "loading":
+                return {"context": {
+                    "topic": "", "summary": "", "content_type": "unknown", "key_points": [],
+                    "can_answer": False, "degraded": True, "reason": "vlm_warming_up",
+                }}
             raw = base64.b64decode(str(payload.get("image_png_b64") or ""))
             image = Image.open(io.BytesIO(raw)).convert("RGB")
 
             def infer(model: Any) -> dict:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise InferenceDeadlineExceededError()
                 if question:
                     return model.understand_for_question(
                         image,
@@ -514,7 +520,10 @@ def register_inference_services(
                     )
                 return model.understand(image, cache_key=payload.get("cache_key"))
 
-            context = run("vlm", infer, lane="background", priority=30, deadline=deadline)
+            context = run(
+                "vlm", infer, lane="interactive" if question else "background",
+                priority=60 if question else 30, deadline=deadline,
+            )
         except InferenceDeadlineExceededError as exc:
             context = {
                 "topic": "", "summary": "", "content_type": "unknown", "key_points": [],

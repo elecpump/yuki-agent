@@ -22,6 +22,7 @@ from yuki.perception.agent import PerceptionAgent
 from yuki.process import ProcessAgent
 from yuki.runtime_bus import LocalRuntimeBus, RuntimeBusProtocol
 from yuki.shutdown import ShutdownManager
+from yuki.startup import Startup, timed_stage
 
 
 class YukiApp:
@@ -65,13 +66,14 @@ class YukiApp:
             process="yuki",
             heartbeat_interval=config.health.heartbeat_interval_s,
         )
+        self.startup = Startup(self.shutdown)
         self.agents = agents or self._build_agents()
         self.gateway = gateway
         self._loop_threads: list[threading.Thread] = []
         self._started = False
 
     def _build_agents(self) -> list[ProcessAgent]:
-        vlm = VlmClient(self.remote_bus)
+        vlm = VlmClient(self.remote_bus, max_msg_size=self.config.bus.max_msg_size)
         stt = SttClient(self.remote_bus)
         local_chat = LocalChatModelClient(self.remote_bus)
         registry = RemoteModelRegistry(self.remote_bus)
@@ -83,14 +85,19 @@ class YukiApp:
                 dimension=self.config.memory.embedding_dimension,
             )
         tts = TtsClient(self.remote_bus)
+        # The worker owns startup policy, including an explicit cold-start choice.
+        for client in (stt, tts, local_chat):
+            client.worker_warmup = True
         return [
             PerceptionAgent(
                 self.config,
+                startup=self.startup,
                 bus=self.local_bus,
                 shutdown=self.shutdown,
             ),
             CognitionAgent(
                 self.config,
+                startup=self.startup,
                 bus=self.local_bus,
                 shutdown=self.shutdown,
                 vlm=vlm,
@@ -114,9 +121,13 @@ class YukiApp:
         setup_agents: list[ProcessAgent] = []
         try:
             for agent in self.agents:
-                agent.setup()
+                with timed_stage(agent.name):
+                    agent.setup()
                 setup_agents.append(agent)
             self.bridge.start()
+            self.health.register_component(
+                "startup", lambda: HealthStatus(True, self.startup.snapshot())
+            )
             self._register_health_components()
             self.health.start()
             self.local_bus.resume_subscriptions()
@@ -144,7 +155,9 @@ class YukiApp:
                     local_model_control=local_model_control,
                     wire_bus=self.remote_bus,
                 )
-                self.gateway.start()
+                with timed_stage("gateway"):
+                    self.gateway.start()
+            self.startup.start()
             self._started = True
         except Exception:
             for agent in reversed(setup_agents):
@@ -157,7 +170,8 @@ class YukiApp:
     def run(self) -> None:
         self.shutdown.register_signal_handlers()
         try:
-            self.setup()
+            with timed_stage("app_setup"):
+                self.setup()
             while not self.shutdown.shutdown_requested:
                 self.shutdown.wait(timeout=1.0)
         finally:

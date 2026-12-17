@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
+from yuki.extensions.skills import Settings as ExtensionSettings
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -60,7 +61,7 @@ def default_model_policies() -> dict[str, ModelPolicyConfig]:
             pinned=True,
         ),
         "tts": ModelPolicyConfig(priority=80, warmup=True),
-        "vlm": ModelPolicyConfig(priority=30),
+        "vlm": ModelPolicyConfig(priority=30, warmup=True),
         "embedding": ModelPolicyConfig(priority=10),
     }
 
@@ -125,12 +126,15 @@ class TextConfig(BaseModel):
     dom_enabled: bool = True
     uia_enabled: bool = True
     ocr_enabled: bool = False
+    ocr_warmup: bool = True
     ttl_s: float = Field(2.0, ge=0.0)
     max_chars: int = Field(50000, ge=100)
     summary_chars: int = Field(500, ge=50)
     key_point_chars: int = Field(160, ge=20)
     provider_timeout_ms: int = Field(80, ge=1)
+    dom_refresh_timeout_ms: int = Field(250, ge=1, le=2000)
     ocr_timeout_ms: int = Field(2000, ge=1)
+    ocr_request_timeout_ms: int = Field(3500, ge=1)
 
 
 class BrainConfig(BaseModel):
@@ -180,8 +184,8 @@ class OmniParserConfig(BaseModel):
     model_path: str = Field("checkpoints/omniparser/icon_detect_v3/model.pt", min_length=1)
     device: Literal["cpu", "cuda"] = "cpu"
     warmup: bool = False
-    image_size: int = Field(640, gt=0, multiple_of=32)
-    confidence_threshold: float = Field(0.05, gt=0.0, le=1.0)
+    image_size: int = Field(960, gt=0, multiple_of=32)
+    confidence_threshold: float = Field(0.10, gt=0.0, le=1.0)
     timeout_ms: int = Field(6000, ge=1)
 
 
@@ -292,6 +296,9 @@ class SoulConfig(BaseModel):
 
 class PerceptionConfig(BaseModel):
     dwell_s: float = Field(2.0, ge=0.0)
+    dynamic_apps: list[str] = Field(default_factory=list)
+    dynamic_interval_s: float = Field(3.0, ge=1.0, le=60.0)
+    change_threshold: float = Field(0.06, gt=0.0, le=1.0)
 
 
 class WakeWordConfig(BaseModel):
@@ -372,6 +379,7 @@ class PersonaConfig(BaseModel):
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     persona_name: str = "yuki"
+    extensions: ExtensionSettings = Field(default_factory=ExtensionSettings)
     plugins: dict[str, dict] = Field(default_factory=dict)
     bus: BusConfig = Field(default_factory=BusConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)

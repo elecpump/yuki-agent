@@ -135,7 +135,14 @@ class ModelOperationStore:
         return self._queue.qsize()
 
     def snapshot(self) -> dict:
+        with self._lock:
+            startup = {
+                op.model: op.state
+                for op in self._operations.values()
+                if op.reason == "startup_warmup" and op.model
+            }
         return {
+            "startup": startup,
             "healthy": self._thread.is_alive() and not self._stop.is_set(),
             "backlog": self.backlog(),
         }

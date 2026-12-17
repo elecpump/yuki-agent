@@ -10,6 +10,7 @@ from yuki.memory.manager import MemoryManager
 from yuki.memory.embedding import EmbeddingProvider
 from yuki.model_client import LocalChatModelClient, RemoteModelRegistry
 from yuki.process import ProcessAgent
+from yuki.startup import Startup
 
 logger = get_logger("yuki.cognition.agent")
 SOUL_REFLECTION_CLOSE_TIMEOUT_S = 1.0
@@ -20,6 +21,7 @@ class CognitionAgent(ProcessAgent):
     name = "cognition"
 
     def __init__(self, config: Config, *, bus=None, shutdown=None,
+                 startup: Startup | None = None,
                  pipeline=None, l1=None, vlm=None, stt=None,
                  frame_client=None, speech_buffer=None,
                  memory: MemoryManager | None = None,
@@ -28,6 +30,7 @@ class CognitionAgent(ProcessAgent):
                  local_chat_model: LocalChatModelClient | None = None,
                  embedding_provider: EmbeddingProvider | None = None) -> None:
         super().__init__(config, bus=bus, shutdown=shutdown)
+        self._startup = startup
         self._pipeline = pipeline
         self._l1 = l1
         self._vlm = vlm
@@ -52,6 +55,7 @@ class CognitionAgent(ProcessAgent):
         runtime = CognitionAssembler(
             self.config,
             self.bus,
+            startup=self._startup,
             pipeline=self._pipeline,
             vlm=self._vlm,
             stt=self._stt,
@@ -77,6 +81,8 @@ class CognitionAgent(ProcessAgent):
         self._soul_reflection_scheduler = assembled.soul_reflection_scheduler
         self._thread_maintenance_scheduler = assembled.thread_maintenance_scheduler
         self._hub.start()
+        if self._registry.skills is not None:
+            self._registry.skills.start()
         if self._thread_maintenance_scheduler is not None:
             self._thread_maintenance_scheduler.start()
         if self._soul_reflection_scheduler is not None:
@@ -86,6 +92,8 @@ class CognitionAgent(ProcessAgent):
         # spec §8 teardown 顺序：停止接收新请求 → scheduler bounded flush →
         # 关闭 hub/model client → 关闭 ThreadStore/MemoryStore。
         self.bus.pause_subscriptions()
+        if self._registry is not None and self._registry.skills is not None:
+            self._registry.skills.close()
         if self._thread_maintenance_scheduler is not None:
             self._thread_maintenance_scheduler.close(
                 timeout_s=self.config.thread.shutdown_timeout_s
@@ -146,6 +154,7 @@ class CognitionAgent(ProcessAgent):
 
     def health_components(self):
         return {
+            "scene": self._health_scene,
             "vlm": self._health_vlm,
             "stt": self._health_stt,
             "brain": self._health_brain,
@@ -155,6 +164,10 @@ class CognitionAgent(ProcessAgent):
             "thread_maintenance": self._health_thread_maintenance,
             "models": self._health_models,
         }
+
+    def _health_scene(self) -> HealthStatus:
+        catalog = getattr(self._registry, "skills", None)
+        return HealthStatus(True, catalog.scene_status() if catalog else {"state": "idle"})
 
     def _health_vlm(self) -> HealthStatus:
         vlm = getattr(self._pipeline, "_vlm", None) if self._pipeline else None

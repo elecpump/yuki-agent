@@ -3,11 +3,12 @@ import io
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Callable
+from collections.abc import Callable
 
 from PIL import Image
 
 from yuki.logger import get_logger
+from yuki.perception.scenes import SceneHistory, changed, signature
 from yuki.perception.scroll import ScrollIdleDetector
 
 logger = get_logger("yuki.perception.capture")
@@ -16,7 +17,7 @@ logger = get_logger("yuki.perception.capture")
 class FrameCapture(ABC):
     """帧捕获抽象：真实实现为 WGC，测试用 fake。"""
 
-    on_frame: Callable[[bytes, dict], None] | None = None
+    on_frame: Callable[[bytes, dict], dict | None] | None = None
 
     @abstractmethod
     def start(self) -> None: ...
@@ -31,6 +32,7 @@ class WgcCapture(FrameCapture):
     def __init__(self, window_hwnd: int, min_update_interval: int = 300) -> None:
         self.window_hwnd = window_hwnd
         self._min_update_interval = min_update_interval
+        self.accept_image: Callable[[Image.Image], bool] | None = None
         self._capture = None
         self._control = None
         self._generation = 0
@@ -52,6 +54,7 @@ class WgcCapture(FrameCapture):
 
         self._capture = windows_capture.WindowsCapture(
             window_hwnd=self.window_hwnd,
+            draw_border=False,
             minimum_update_interval=self._min_update_interval,
         )
         generation = self._generation
@@ -107,8 +110,13 @@ class WgcCapture(FrameCapture):
             logger.exception("wgc frame callback failed")
 
     def _frame_to_png(self, frame) -> bytes:
-        # Avoid materializing a strided 3-channel NumPy view for each BGRA frame.
-        image = Image.fromarray(frame.frame_buffer).convert("RGB")
+        # WindowsCapture supplies BGRA, sometimes with padding at the end of each row.
+        pixels = frame.frame_buffer
+        mode = "BGRX" if pixels.shape[2] == 4 else "BGR"
+        data = pixels if pixels.flags.c_contiguous else pixels.tobytes()
+        image = Image.frombytes("RGB", (frame.width, frame.height), data, "raw", mode)
+        if self.accept_image is not None and not self.accept_image(image):
+            return b""
         buf = io.BytesIO()
         image.save(buf, format="PNG", compress_level=1)
         return buf.getvalue()
@@ -139,6 +147,8 @@ class SnapshotCapture(FrameCapture):
     def __init__(self, window_hwnd: int, dwell_s: float) -> None:
         self.window_hwnd = window_hwnd
         self._delay = max(0.3, dwell_s)
+        self._interval: float | None = None
+        self._history: SceneHistory | None = None
         self._condition = threading.Condition()
         self._capture_lock = threading.Lock()
         self._deadline: float | None = None
@@ -155,6 +165,7 @@ class SnapshotCapture(FrameCapture):
 
     def stop(self) -> None:
         with self._condition:
+            self._history = None
             worker, self._worker = self._worker, None
             self._generation += 1
             self._deadline = None
@@ -162,10 +173,19 @@ class SnapshotCapture(FrameCapture):
         if worker is not None:
             worker.join(timeout=2)
 
-    def update_window(self, window_hwnd: int) -> None:
+    def update_window(
+        self, window_hwnd: int, *, interval: float | None = None, threshold: float = 0.06,
+    ) -> None:
         with self._condition:
+            self._interval = interval
+            self._history = SceneHistory(threshold) if interval else None
             self.window_hwnd = int(window_hwnd or 0)
             self.schedule()
+
+    def pause_sampling(self) -> None:
+        with self._condition:
+            self._interval = None
+            self._condition.notify_all()
 
     def schedule(self) -> None:
         with self._condition:
@@ -178,26 +198,42 @@ class SnapshotCapture(FrameCapture):
             with self._condition:
                 if self._worker is not threading.current_thread():
                     return
-                if self._deadline is None:
-                    self._condition.wait()
-                    continue
-                remaining = self._deadline - time.monotonic()
-                if remaining > 0:
-                    self._condition.wait(remaining)
+                deadline = self._deadline
+                periodic = deadline is None
+                if deadline is None:
+                    if self._interval is None:
+                        expiry = self._history.next_expiry() if self._history else None
+                        self._condition.wait(expiry)
+                        continue
+                    deadline = time.monotonic() + self._interval
+                if not self._wait_until_due(deadline):
                     continue
                 generation = self._generation
                 self._deadline = None
-            self.snapshot(generation)
+            self.snapshot(generation, periodic=periodic)
 
-    def snapshot(self, generation: int | None = None) -> bool:
+    def _wait_until_due(self, deadline: float) -> bool:
+        # Wake for memory expiry without changing the next sampling deadline.
+        while (remaining := deadline - time.monotonic()) > 0:
+            expiry = self._history.next_expiry() if self._history else None
+            if self._condition.wait(min(remaining, expiry) if expiry is not None else remaining):
+                return False  # focus, scroll, pause or stop
+        return True
+
+    def snapshot(
+        self, generation: int | None = None, *, periodic: bool = False, compare: bool = False,
+    ) -> dict:
+        background = generation is not None
         with self._capture_lock:
             with self._condition:
                 if self._worker is None or not self.window_hwnd:
-                    return False
+                    return {}
                 if generation is not None and generation != self._generation:
-                    return False
+                    return {}
                 generation = self._generation
                 hwnd = self.window_hwnd
+                history = self._history
+                baseline = history.baseline() if history else None
             ready = threading.Event()
             result = []
 
@@ -208,20 +244,44 @@ class SnapshotCapture(FrameCapture):
 
             capture = WgcCapture(hwnd)
             capture.on_frame = receive
+            keyframe = []
+
+            def accept(image: Image.Image) -> bool:
+                sample = signature(image)
+                if periodic and baseline is not None and not changed(
+                    baseline, sample, history.threshold,
+                ):
+                    return False
+                reduced = image.copy()
+                reduced.thumbnail((768, 432))
+                keyframe.append((sample, reduced))
+                return True
+
+            if history and background:
+                capture.accept_image = accept
             try:
                 capture.start()
                 if not ready.wait(1.0):
-                    return False
+                    return {}
             except Exception:
                 logger.warning("window snapshot failed", exc_info=True)
-                return False
+                return {}
             finally:
                 capture.stop()
             with self._condition:
                 if generation != self._generation or self.on_frame is None:
-                    return False
-                self.on_frame(*result[0])
-                return True
+                    return {}
+                png, meta = result[0]
+                if not png or (periodic and self._interval is None):
+                    return {}
+                if periodic:
+                    meta["visual_change"] = True
+                stored = self.on_frame(png, meta) or {}
+                if stored and history and keyframe:
+                    history.add(*keyframe[0])
+                if stored and history and compare:
+                    return {**stored, **history.previous(png)}
+                return stored
 
 
 class NullCapture(FrameCapture):
@@ -246,9 +306,7 @@ class FrameStrategy:
         self._require_idle = require_idle
 
     def should_capture(self) -> bool:
-        if self._require_idle and not self._idle.is_idle():
-            return False
-        return True
+        return not self._require_idle or self._idle.is_idle()
 
 
 class FrameStore:
@@ -317,9 +375,9 @@ def make_frame_service(
         except Exception:
             logger.exception("frame stored callback failed")
 
-    def on_frame(png: bytes, meta: dict) -> None:
+    def on_frame(png: bytes, meta: dict) -> dict:
         if not strategy.should_capture():
-            return
+            return {}
         frame_hwnd = meta.get("hwnd", hwnd or getattr(capture, "window_hwnd", None))
         snapshot = store.store(
             png=png,
@@ -328,14 +386,18 @@ def make_frame_service(
             ts=meta["ts"],
             hwnd=frame_hwnd,
         )
+        if meta.get("visual_change"):
+            snapshot["visual_change"] = True
         notify_stored(snapshot)
+        return snapshot
 
     capture.on_frame = on_frame
 
     def handler(payload: dict) -> dict:
         if isinstance(capture, SnapshotCapture) and payload.get("refresh"):
-            if not strategy.should_capture() or not capture.snapshot():
+            if not strategy.should_capture():
                 return {}
+            return capture.snapshot(compare=bool(payload.get("compare")))
         return store.latest()
 
     bus.respond("frame", handler)

@@ -12,6 +12,7 @@ dependencies = ["pyzmq>=25", "structlog>=24", "pydantic>=2", "PyYAML>=6",
 
 [project.optional-dependencies]
 livekit = ["livekit-agents==1.9.3", "livekit-plugins-silero==1.9.3"]
+mcp = ["mcp>=1.12,<2", "jsonschema>=4.20"]
 windows = [
     "windows-capture>=2.0",
     "sounddevice>=0.5",

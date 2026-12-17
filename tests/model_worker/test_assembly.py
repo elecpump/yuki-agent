@@ -2,7 +2,6 @@ import os
 import sys
 import threading
 import time
-
 from types import SimpleNamespace
 
 import pytest
@@ -46,6 +45,7 @@ def test_worker_assembly_registers_catalog_and_services_without_loading_models()
         assert "models/operations/submit" in bus.services
         assert bus.services["models/health"][1] == "control"
         assert runtime.manager.get_model_health("vlm")["runtime_state"] == "disabled"
+        assert runtime.manager.get_model_health("vlm")["vram_estimate_gb"] == 9.0
         assert runtime.manager.get_model_health("tts")["vram_estimate_gb"] == 4.0
         preflight = runtime.manager.preflight("vlm")
         assert preflight["models"]["vlm"]["checks"][0]["name"] == "model_interface"

@@ -50,6 +50,7 @@ from yuki.cognition.voiceprint import CampPlus, Voiceprint
 from yuki.cognition.text_client import TextClient
 from yuki.cognition.vad import FsmnVadBackend
 from yuki.config import Config
+from yuki.extensions.skills import Skills
 from yuki.functions.memory_tools import register_memory_functions
 from yuki.functions.perception_tools import register_perception_tools
 from yuki.functions.web_search import register_web_search
@@ -73,6 +74,7 @@ from yuki.model_client import LocalChatModelClient, RemoteModelRegistry
 from yuki.perception.screen_elements import ScreenElements
 from yuki.runtime_bus import RuntimeBusProtocol
 from yuki.topics import Topics
+from yuki.startup import Startup
 
 logger = get_logger("yuki.cognition.assembly")
 
@@ -165,6 +167,7 @@ class CognitionAssembler:
         config: Config,
         bus: RuntimeBusProtocol,
         *,
+        startup: Startup | None = None,
         pipeline=None,
         vlm=None,
         stt=None,
@@ -179,6 +182,7 @@ class CognitionAssembler:
     ) -> None:
         self.config = config
         self.bus = bus
+        self.startup = startup
         self.pipeline = pipeline
         self.vlm = vlm
         self.stt = stt
@@ -218,7 +222,8 @@ class CognitionAssembler:
                 vlm_enabled=vlm_config.enabled,
                 background_vlm_enabled=vlm_config.background_enabled,
                 screen_element_extractor=(
-                    ScreenElements(omniparser_config).extract if omniparser_config.enabled else None
+                    ScreenElements(omniparser_config, startup=self.startup).extract
+                    if omniparser_config.enabled else None
                 ),
                 respond_to_verified_speech=self.config.stt.respond_to_verified_speech,
                 verified_interruption=(
@@ -313,6 +318,7 @@ class CognitionAssembler:
         )
         soul_store.set_on_updated(lambda: persona_refresh(refine=False))
         register_soul_functions(registry, soul_store)
+        registry.skills = Skills(self.config.extensions, registry, self.bus, self.model_registry)
         soul_reflection_scheduler = None
         thread_maintenance_scheduler = None
         if cloud_client is not None:
@@ -522,11 +528,10 @@ class CognitionAssembler:
             end_silence_ms=vad_cfg.end_silence_ms,
         )
         if stt_cfg.enabled and stt_cfg.warmup:
-            # Starting a voice session runs VAD on buffered audio before returning.
-            try:
-                vad.load()
-            except Exception:
-                logger.warning("vad startup warmup failed", exc_info=True)
+            if self.startup is None:
+                vad.warmup()
+            else:
+                self.startup.defer("vad", vad.load)
         return SpeechBuffer(
             vad=vad,
             gate_silence=stt_cfg.enabled and stt_cfg.continuous_listening,

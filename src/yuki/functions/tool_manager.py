@@ -113,6 +113,8 @@ class ToolManager:
     def register(self, tool: ToolDefinition) -> None:
         if tool.name in self._tools:
             raise RegistryError(f"tool already registered: {tool.name!r}")
+        if self.wire_name(tool.name) in self._wire_to_internal():
+            raise RegistryError(f"ambiguous tool name: {tool.name!r}")
         if tool.cost not in ("light", "heavy"):
             raise RegistryError(f"invalid tool cost for {tool.name!r}: {tool.cost!r}")
         self._tools[tool.name] = tool

@@ -436,3 +436,37 @@ def test_speech_can_start_while_local_token_generation_owns_shared_slot():
         jobs.close()
         speech.close()
         scheduler.close()
+
+
+def test_warming_vlm_yields_to_ready_speech_and_skips_image_decode():
+    from concurrent.futures import ThreadPoolExecutor
+
+    bus = FakeBus()
+    manager = ModelManager()
+    scheduler = ModelInferenceScheduler()
+    started = threading.Event()
+    release = threading.Event()
+
+    def warmup():
+        started.set()
+        release.wait(5)
+        return FakeVlm()
+
+    _register(manager, "stt", FakeStt())
+    manager.load("stt")
+    manager.register(ManagedModelSpec(name="vlm", loader=warmup))
+    register_inference_services(bus, manager, scheduler)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        warming = pool.submit(manager.load, "vlm")
+        try:
+            assert started.wait(1)
+            result = bus.services["model/vlm_understand_question"]({"image_png_b64": "invalid"})
+            assert result["context"]["reason"] == "vlm_warming_up"
+            speech = pool.submit(manager.run_inference, "stt", lambda model: "ready")
+            assert speech.result(timeout=1) == "ready"
+            status = pool.submit(manager.get_overall_status).result(timeout=1)
+            assert status["models"]["vlm"]["runtime_state"] == "loading"
+            assert not warming.done()
+        finally:
+            release.set()
+            scheduler.close()

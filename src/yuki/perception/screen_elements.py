@@ -9,6 +9,7 @@ from PIL import Image
 from yuki.config import OmniParserConfig
 from yuki.logger import get_logger
 from yuki.perception.omniparser import OmniParserDetector, OmniParserDeviceUnavailable
+from yuki.startup import Startup
 
 logger = get_logger("yuki.perception.screen_elements")
 _MAX_ELEMENTS = 24
@@ -17,7 +18,7 @@ _MAX_ELEMENTS = 24
 class ScreenElements:
     """Run a single local detector job at a time and reuse the last frame's result."""
 
-    def __init__(self, config: OmniParserConfig) -> None:
+    def __init__(self, config: OmniParserConfig, *, startup: Startup | None = None) -> None:
         self._detector = OmniParserDetector(
             model_path=config.model_path,
             image_size=config.image_size,
@@ -29,7 +30,9 @@ class ScreenElements:
         self._frame_key: tuple | None = None
         self._job: Future[dict] | None = None
         self._warmup_done = Event()
-        if config.warmup:
+        if config.warmup and startup is not None:
+            startup.defer("omniparser", self._warmup)
+        elif config.warmup:
             Thread(target=self._warmup, name="yuki-omniparser-warmup", daemon=True).start()
         else:
             self._warmup_done.set()
@@ -65,11 +68,13 @@ class ScreenElements:
         except TimeoutError:
             return {**result, "degraded": True, "reason": "omniparser_timeout"}
 
-    def _warmup(self) -> None:
+    def _warmup(self) -> bool:
         try:
             self._detector.warmup()
+            return True
         except Exception:
             logger.warning("omniparser warmup failed", exc_info=True)
+            return False
         finally:
             self._warmup_done.set()
 

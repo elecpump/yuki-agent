@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from yuki.startup import timed_stage
+
 
 class ModelReadinessState(str, Enum):
     DISABLED = "disabled"
@@ -153,7 +155,8 @@ class ModelController:
                 self._runtime.accepting_calls = False
                 self._runtime.last_error_code = None
             try:
-                handle = self.spec.loader()
+                with timed_stage(f"model.{self.spec.name}.load"):
+                    handle = self.spec.loader()
             except Exception:
                 with self._condition:
                     self._runtime.state = ModelReadinessState.FAILED

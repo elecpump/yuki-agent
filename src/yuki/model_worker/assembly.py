@@ -26,9 +26,9 @@ from yuki.model_worker.services import (
 )
 from yuki.runtime_bus import RuntimeBusProtocol
 
-
 _CATALOG_VRAM_MB = {
-    "vlm": 5 * 1024,
+    # Qwen3-VL-8B NF4 peaked at 8.22 GiB on a 1080p desktop.
+    "vlm": 9 * 1024,
     "stt": 1536,
     "local_chat": 2 * 1024,
     # 实测 IndexTTS-2.5 全模型驻留约 5.5GB（w2v-bert fp32 + gpt fp32 + qwen fp16
@@ -75,6 +75,7 @@ def assemble_model_worker(
     vlm = VisualUnderstander(
         model_id=config.vlm.model,
         cache_dir=config.vlm.cache_dir,
+        warmup_inference=config.models.policies["vlm"].warmup,
         enabled=config.vlm.enabled,
         cache_manager=cache_manager,
     )
@@ -178,8 +179,11 @@ def assemble_model_worker(
     )
     manager.start_maintenance()
 
-    for name, policy in config.models.policies.items():
-        if policy.warmup and name in manager.names():
+    # Queue latency-sensitive speech and chat before optional vision.
+    registered = set(manager.names())
+    policies = sorted(config.models.policies.items(), key=lambda item: -item[1].priority)
+    for name, policy in policies:
+        if policy.warmup and name in registered and manager.get_model_health(name)["runtime_enabled"]:
             operations.submit(
                 idempotency_key=f"startup-warmup:{name}",
                 action="load",

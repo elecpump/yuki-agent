@@ -26,8 +26,8 @@ class OmniParserDetector:
         self,
         *,
         model_path: str | Path,
-        confidence_threshold: float = 0.05,
-        image_size: int = 1280,
+        confidence_threshold: float = 0.10,
+        image_size: int = 960,
         device: str = "cpu",
     ) -> None:
         if image_size <= 0 or image_size % 32:
@@ -49,6 +49,8 @@ class OmniParserDetector:
         draw = ImageDraw.Draw(screenshot)
         draw.rectangle((0, 0, width, height // 8), fill="#23374e")
         draw.text((width // 16, height // 4), "File   Edit   View", fill="black")
+        self.detect(screenshot)
+        # TorchScript specializes the profiled graph on the second call.
         self.detect(screenshot)
 
     def detect(self, image: Image.Image) -> list[dict]:

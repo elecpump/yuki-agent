@@ -1,14 +1,15 @@
 from yuki.config import Config
 from yuki.health import HealthStatus
-from yuki.perception.observation import StableContentObservation
 from yuki.perception.audio import AudioCapture
 from yuki.perception.capture import FrameStrategy, SnapshotCapture, WgcCapture, make_frame_service
+from yuki.perception.observation import StableContentObservation
 from yuki.perception.scroll import ScrollHook, ScrollIdleDetector
 from yuki.perception.system_monitor import ForegroundProbe, SystemMonitor
 from yuki.perception.text import build_text_services
 from yuki.perception.wake_word import WakeWordDetector
 from yuki.process import ProcessAgent
 from yuki.topics import Topics
+from yuki.startup import Startup
 
 DESKTOP_APP_NAME = "yuki-desktop"
 
@@ -19,8 +20,9 @@ class PerceptionAgent(ProcessAgent):
     def __init__(self, config: Config, *, bus=None, shutdown=None,
                  capture=None, monitor=None, audio=None, scroll_hook=None,
                  strategy=None, foreground_hwnd: int | None = None,
-                 wake_word=None) -> None:
+                 wake_word=None, startup: Startup | None = None) -> None:
         super().__init__(config, bus=bus, shutdown=shutdown)
+        self._startup = startup
         self._capture = capture
         self._monitor = monitor
         self._audio = audio
@@ -57,9 +59,16 @@ class PerceptionAgent(ProcessAgent):
             # Keep the external capture target while composing a desktop analysis request.
             desktop_focused = payload.get("app") == DESKTOP_APP_NAME
             if desktop_focused:
+                if isinstance(capture, SnapshotCapture):
+                    capture.pause_sampling()
                 return
             hwnd = payload.get("hwnd")
-            if hwnd is not None and hasattr(capture, "update_window"):
+            if hwnd is not None and isinstance(capture, SnapshotCapture):
+                config = self.config.perception
+                apps = {name.lower().removesuffix(".exe") for name in config.dynamic_apps if name}
+                interval = config.dynamic_interval_s if payload.get("app") in apps else None
+                capture.update_window(hwnd, interval=interval, threshold=config.change_threshold)
+            elif hwnd is not None and hasattr(capture, "update_window"):
                 capture.update_window(hwnd)
             self.bus.publish(
                 Topics.FOCUS_CHANGED,
@@ -99,6 +108,7 @@ class PerceptionAgent(ProcessAgent):
                 self.bus,
                 config=self.config.text,
                 frame_store=frame_store,
+                startup=self._startup,
             )
 
         self._components = {

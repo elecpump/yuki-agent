@@ -12,7 +12,7 @@ from typing import Any
 from PIL import Image
 
 from yuki.cognition.asr_session import AsrSession
-from yuki.cognition.voiceprint import Voiceprint
+from yuki.cognition.desktop_intent import compare_recent_scene
 from yuki.cognition.frame_client import FrameClient
 from yuki.cognition.situation import (
     build_situation_update,
@@ -26,8 +26,17 @@ from yuki.cognition.speech_buffer import SpeechSegmenter
 from yuki.cognition.stt import SpeechRecognizer
 from yuki.cognition.text_client import TextClient
 from yuki.cognition.vlm import VisualUnderstander
+from yuki.cognition.voiceprint import Voiceprint
+from yuki.functions.screen import active_observation
+from yuki.extensions.scenes import page_hint, progress
 from yuki.logger import get_logger, get_situation_logger
+from yuki.model_client import VlmClient
 from yuki.topics import Topics
+
+__all__ = [
+    "DeepRateLimiter", "PerceptionPipeline", "build_pipeline", "cache_key_for",
+    "decode_png_b64", "scroll_band",
+]
 
 logger = get_logger("yuki.cognition.pipeline")
 
@@ -163,6 +172,8 @@ class PerceptionPipeline:
         self._deep_limiter = DeepRateLimiter(self._deep_interval_s, clock=clock)
         self._observation_lock = threading.Lock()
         self._foreground_hwnd: int | None = None
+        self._focus: dict = {}
+        self._focus_generation = 0
         self._latest_observation: dict | None = None
         self._last_understood_frame: tuple[str, int, float | None] | None = None
         self._deep_timer_stop = threading.Event()
@@ -204,6 +215,11 @@ class PerceptionPipeline:
         return self._frame_client.get_latest()
 
     def _frame_matches_observation(self, payload: dict, frame: dict | None) -> bool:
+        if payload.get("frame_id") is not None and (
+            not frame or frame.get("frame_id") != payload["frame_id"]
+            or (payload.get("frame_ts") is not None and payload["frame_ts"] != frame.get("ts"))
+        ):
+            return False
         payload_hwnd = self._int_or_none(payload.get("hwnd"))
         frame_hwnd = self._int_or_none(frame.get("hwnd")) if frame else None
         if payload_hwnd is not None and frame_hwnd is not None:
@@ -314,11 +330,14 @@ class PerceptionPipeline:
 
     def _process_content_ready_deep_if_needed(self, topic: str, payload: dict) -> None:
         frame = self._frame_for_payload(payload)
+        if not self._frame_matches_observation(payload, frame):
+            return
         if frame_id_for(payload, frame or {}) is None:
             return
-        evidence = self._safe_text_evidence(payload, frame)
-        if not self._needs_deep(evidence):
-            return
+        if payload.get("reason") != "visual_change":
+            evidence = self._safe_text_evidence(payload, frame)
+            if not self._needs_deep(evidence):
+                return
         self._process_content_ready_deep(topic, payload, frame=frame, bypass=False)
 
     def _process_content_ready_deep(
@@ -398,12 +417,47 @@ class PerceptionPipeline:
     ) -> dict | None:
         if not frame or not frame.get("png"):
             return None
-        image = decode_png_b64(frame["png"])
-        if image is None:
-            return {"topic": "", "degraded": True, "reason": "decode_failed"}
-        fingerprint = f"{image.width}x{image.height}:{sha256(image.tobytes()).hexdigest()}"
+        png = frame["png"]
+        request = active_observation.get()
+        remote = isinstance(self._vlm, VlmClient)
+        comparison = bool(question and compare_recent_scene(question))
+        corner = re.search(r"(?:放大|仔细看).{0,6}(左上|右上|左下|右下)", question or "")
+        if (remote and not comparison and not corner and isinstance(png, bytes)
+                and len(png) <= self._vlm.max_png_bytes):
+            image = png
+            fingerprint = "png:" + sha256(png).hexdigest()
+        else:
+            image = decode_png_b64(png)
+            if image is None:
+                return {"topic": "", "degraded": True, "reason": "decode_failed"}
+            if comparison:
+                previous = decode_png_b64(frame["previous_png"]) if frame.get("previous_png") else None
+                if not previous:
+                    return {"degraded": True, "reason": "no_previous_scene"}
+                image.thumbnail((768, 432))
+                pair = Image.new("RGB", (previous.width + image.width, max(previous.height, image.height)))
+                pair.paste(previous)
+                pair.paste(image, (previous.width, 0))
+                image = pair
+                age = frame.get("previous_age_s")
+                question = (
+                    f"左图为约 {age} 秒前，右图为现在。只能比较两帧可见差异。{question}"
+                    "按「之前：…；现在：…」逐帧列全所问各项。若问位置，每帧都要"
+                    "说明目标在同一个固定参照物的哪一侧，不能把拼图排列当作运动。"
+                )
+            elif corner:
+                x = 0 if "左" in corner[1] else image.width * 2 // 5
+                y = 0 if "上" in corner[1] else image.height * 2 // 5
+                image = image.crop((x, y, x + image.width - image.width * 2 // 5,
+                                    y + image.height - image.height * 2 // 5))
+                question = f"截图已裁剪至原窗口{corner[1]}区域。{question}"
+            fingerprint = f"{image.width}x{image.height}:{sha256(image.tobytes()).hexdigest()}"
         cache_key = deep_cache_key_for(payload, image_fingerprint=fingerprint, question=question)
         if question is not None:
+            if remote and request:
+                return self._vlm.understand_for_question(
+                    image, question, cache_key=cache_key, deadline=request.deadline,
+                )
             return self._vlm.understand_for_question(image, question, cache_key=cache_key)
         return self._vlm.understand(image, cache_key=cache_key)
 
@@ -431,6 +485,8 @@ class PerceptionPipeline:
             "topic": topic,
             "summary": summary,
             "content_type": f"text/{evidence.get('source', 'unknown')}",
+            "page_hint": page_hint(evidence.get("url", "")),
+            "scroll_percent": progress(evidence.get("scroll_percent")),
             "key_points": points,
             "confidence": 0.55 if evidence.get("source") == "ocr" else 0.6,
             "degraded": False,
@@ -469,6 +525,9 @@ class PerceptionPipeline:
         if hwnd is not None:
             with self._observation_lock:
                 self._foreground_hwnd = hwnd
+                self._focus = {k: payload[k] for k in ("hwnd", "app", "title", "url") if k in payload}
+                self._focus_generation += 1
+                self._latest_observation = None
         if payload.get("content_ready_deferred"):
             return
         self.on_content_ready(topic, payload)
@@ -633,13 +692,31 @@ class PerceptionPipeline:
         return context
 
     def latest_frame(self) -> dict:
-        return self._frame_client.get_latest()
+        request = active_observation.get()
+        if request is None:
+            return self._frame_client.get_latest()
+        if request.frame is None:
+            with self._observation_lock:
+                request.target = dict(self._focus)
+                request.focus_generation = self._focus_generation
+            request.frame = {}
+            if compare_recent_scene(request.question) and isinstance(self._frame_client, FrameClient):
+                frame = self._frame_client.get_comparison()
+            else:
+                frame = self._frame_client.get_latest()
+            if frame and self._frame_matches_foreground(frame):
+                request.frame = frame
+            elif frame:
+                request.target = {}
+        return request.frame
 
     def screen_elements(self) -> dict:
         if self._screen_element_extractor is None:
             return {"elements": [], "degraded": True, "reason": "omniparser_disabled"}
 
         frame = self.latest_frame()
+        if not frame or not frame.get("png"):
+            return {"elements": [], "degraded": True, "reason": "no_frame"}
         if self._frame_matches_foreground(frame):
             result = self._screen_element_extractor(frame)
             if self._frame_matches_foreground(frame):
@@ -652,7 +729,11 @@ class PerceptionPipeline:
 
     def _frame_matches_foreground(self, frame: dict) -> bool:
         with self._observation_lock:
-            return self._frame_matches_observation({"hwnd": self._foreground_hwnd}, frame)
+            request = active_observation.get()
+            if request and request.focus_generation != self._focus_generation:
+                request.target = {}
+                return False
+            return self._foreground_hwnd is None or frame.get("hwnd") == self._foreground_hwnd
 
     @property
     def frame_client(self) -> FrameClient:
@@ -672,21 +753,48 @@ class PerceptionPipeline:
 
     def current_text(self) -> dict:
         frame = self.latest_frame()
+        if not frame or frame.get("frame_id") is None or not frame.get("png"):
+            return {"text": "", "degraded": True, "reason": "no_frame"}
+        mismatch = {"text": "", "degraded": True, "reason": "frame_window_mismatch"}
+        if not self._frame_matches_foreground(frame):
+            return mismatch
+        request = active_observation.get()
         payload = {
-            "reason": "tool_call",
-            "frame_id": frame.get("frame_id") if frame else None,
-            "hwnd": frame.get("hwnd") if frame else None,
+            **self._focus, "reason": "tool_call",
+            "defer_ocr": bool(request and request.defer_ocr and self._vlm_enabled),
+            "locate_control": bool(request and re.search(
+                r"按钮|控件|图标|位置|布局|button|icon|layout", request.question, re.IGNORECASE,
+            )),
+            "whole_page": bool(request and re.search(
+                r"整页|全文|整个页面|整篇|whole page|entire page", request.question, re.IGNORECASE,
+            )),
+            "frame_id": frame["frame_id"], "hwnd": frame.get("hwnd"),
         }
-        return self._safe_text_evidence(payload, frame) or {
-            "text": "", "degraded": True, "reason": "text_unavailable",
-        }
+        if request:
+            payload["deadline_monotonic_s"] = request.deadline
+        if request and not payload["whole_page"] and not payload["locate_control"]:
+            corners = re.findall(r"(?:左|右)(?:上|下)角", request.question)
+            if len(corners) == 1 and re.search(r"编号|批次|号码|版本号|时间|读出", request.question):
+                payload["ocr_corner"] = corners[0]
+        evidence = self._safe_text_evidence(payload, frame)
+        if not self._frame_matches_foreground(frame) or not self._frame_matches_observation(
+            evidence, frame,
+        ):
+            return mismatch
+        if request:
+            request.lines = evidence.get("lines")
+        return evidence or {"text": "", "degraded": True, "reason": "text_unavailable"}
 
     def understand_screen_deep(
         self, *, bypass_rate_limit: bool | None = None, question: str | None = None,
     ) -> dict:
         if not self._vlm_enabled:
             return {"topic": "", "degraded": True, "reason": "vlm_disabled"}
-        frame = self._frame_client.get_latest()
+        frame = self.latest_frame()
+        if not frame or not frame.get("png"):
+            return {"topic": "", "degraded": True, "reason": "no_frame"}
+        if not self._frame_matches_foreground(frame):
+            return {"topic": "", "degraded": True, "reason": "frame_window_mismatch"}
         payload = {
             "reason": "user_request",
             "frame_id": frame.get("frame_id") if frame else None,
@@ -701,7 +809,13 @@ class PerceptionPipeline:
         frame_ts = frame.get("ts")
         payload["source_id"] = f"frame:{payload['hwnd']}:{frame_id}:{frame_ts}"
         question = (question or "").strip() or None
+        if question and not compare_recent_scene(question) and not re.search(
+            r"刚才|之前|上次|变化过程|earlier|previous", question, re.IGNORECASE,
+        ):
+            payload["source_id"] = f"window:{payload['hwnd']}:{self._focus_generation}"
         context = self._understand_observation_deep(payload, frame, question=question)
+        if not self._frame_matches_foreground(frame):
+            return {"topic": "", "degraded": True, "reason": "frame_window_mismatch"}
         if context is None:
             return {"topic": "", "degraded": True, "reason": "no_frame"}
         return {**context, "frame_id": frame_id, "hwnd": payload["hwnd"], "frame_ts": frame_ts}

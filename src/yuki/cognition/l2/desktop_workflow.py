@@ -16,8 +16,10 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from yuki.cognition.desktop_intent import compare_recent_scene
 from yuki.cognition.l2.chat import ChatClient, CloudError
 from yuki.functions.registry import FunctionRegistry
+from yuki.functions.screen import ScreenObservation, active_observation
 
 _SOURCE_LIMIT = 4000
 _MIN_SCREEN_CHARACTERS = 24
@@ -28,9 +30,21 @@ _LAYOUT_QUESTION = re.compile(
     r"\b(?:layouts?|(?:clickable|interactive) (?:elements?|regions?))\b",
     re.IGNORECASE,
 )
+_LOCATE = re.compile(
+    r"(?:按钮|控件|图标).{0,8}(?:在哪|位置|在哪里)|(?:在哪|找不到|找到).{0,15}(?:按钮|控件|图标)"
+    r"|where.{0,40}(?:button|icon)", re.IGNORECASE,
+)
+_RANK_QUESTION = re.compile(
+    r"哪(?:一|个|一个)?(?:天|日|周|月|季度|年|时段|组|项).{0,24}最[高低多少大小]|"
+    r"\bwhich (?:day|week|month|quarter|year|group)\b.{0,60}\b(?:most|least|highest|lowest)\b",
+    re.IGNORECASE,
+)
+_ISOLATED_NUMBER = re.compile(r"^[ \t]*[-+]?\d[\d,.]*%?[ \t]*$", re.MULTILINE)
 _VISUAL_QUESTION = re.compile(
     r"图表|柱状图|折线图|饼图|散点图|流程图|示意图|插图|图片|图里|图中|图标(?!分布)|颜色|"
-    r"左上角|右上角|左下角|右下角|"
+    r"左上角|右上角|左下角|右下角|穿的|穿着|穿了|衣服|服装|表情|长相|什么样子|"
+    r"发生了什么|在干什么|在做什么|什么动作|什么场景|画面变化|游戏画面|"
+    r"\b(?:wearing|happening|outfit|scene)\b|"
     r"\b(?:charts?|graphs?|plots?|diagrams?|images?|icons?|colou?rs?|"
     r"(?:top|bottom)[ -](?:left|right))\b",
     re.IGNORECASE,
@@ -38,7 +52,7 @@ _VISUAL_QUESTION = re.compile(
 _NO_EVIDENCE = "我暂时没有读到可用的屏幕内容，也没有找到相关记忆。你可以补充页面文字或报错，我再帮你分析。"
 _RETRYABLE_READ = object()
 _TEMPORARY_REASONS = {
-    "frame_window_mismatch", "inference_deadline_exceeded", "inference_failed",
+    "frame_window_mismatch", "inference_deadline_exceeded", "inference_failed", "vlm_warming_up",
     "model_worker_unavailable", "no_frame", "ocr_busy", "ocr_timeout", "omniparser_busy",
     "omniparser_timeout", "omniparser_warming_up",
     "rate_limited", "text_failed", "text_timeout", "text_unavailable", "warming_up",
@@ -83,6 +97,8 @@ class _DesktopContext:
     client: ChatClient
     registry: FunctionRegistry
     deadline: float
+    observation: ScreenObservation
+    instructions: str = ""
     resuming: bool = False
     live_only: bool = False
 
@@ -92,7 +108,11 @@ class _DesktopContext:
     def read(self, name: str, arguments: dict | None = None) -> object:
         if self.remaining_s() <= 0:
             return _RETRYABLE_READ
-        response = self.registry.dispatch({"name": name, "arguments": arguments or {}})
+        token = active_observation.set(self.observation)
+        try:
+            response = self.registry.dispatch({"name": name, "arguments": arguments or {}})
+        finally:
+            active_observation.reset(token)
         if response.get("ok") is True:
             return response.get("result")
         if response.get("error", {}).get("code") in {"handler_error", "rate_limited"}:
@@ -142,8 +162,20 @@ def _capture_order(screen: _Evidence, vision: _Evidence) -> int:
     return 0
 
 
-def _read_screen(_state: _DesktopState, runtime: Runtime[_DesktopContext]) -> _DesktopState:
-    result = runtime.context.read("text.extract")
+def _read_screen(state: _DesktopState, runtime: Runtime[_DesktopContext]) -> _DesktopState:
+    question = state["utterance"]
+    context = runtime.context
+    context.observation.defer_ocr = bool(
+        (compare_recent_scene(question) or _VISUAL_QUESTION.search(question)
+         or _RANK_QUESTION.search(question))
+        and not _LOCATE.search(question) and not _LAYOUT_QUESTION.search(question)
+    )
+    return _screen_evidence(context)
+
+
+def _screen_evidence(context: _DesktopContext) -> _DesktopState:
+    result = context.read("text.extract")
+    context.observation.defer_ocr = isinstance(result, dict) and result.get("ocr_deferred") is True
     if not isinstance(result, dict):
         return {"screen": _unavailable(result), "screen_hwnd": None, "memory_hint": ""}
     text = _text(result.get("text"))
@@ -189,8 +221,13 @@ def _needs_vision(state: _DesktopState) -> bool:
     question = state["utterance"]
     return (
         state["screen"]["status"] != "可用"
+        or compare_recent_scene(question)
         or _VISUAL_QUESTION.search(question) is not None
+        # OCR may flatten chart ticks and values into a list with no label association.
+        or (_RANK_QUESTION.search(question) is not None
+            and len(_ISOLATED_NUMBER.findall(state["screen"]["text"])) >= 3)
         or _LAYOUT_QUESTION.search(question) is not None
+        or _LOCATE.search(question) is not None
     )
 
 
@@ -200,17 +237,55 @@ def _check_screen(state: _DesktopState) -> Command[Literal["read_vision", "fill_
 
 def _read_vision(state: _DesktopState, runtime: Runtime[_DesktopContext]) -> _DesktopState:
     context = runtime.context
+    updates = _visual_evidence(state, context)
+    if (context.observation.defer_ocr and not updates.get("vision", {}).get("text")
+            and not compare_recent_scene(state["utterance"]) and "screen" not in updates):
+        context.observation.defer_ocr = False
+        updates.update(_screen_evidence(context))
+    return updates
+
+
+def _visual_evidence(state: _DesktopState, context: _DesktopContext) -> _DesktopState:
     question = state["utterance"]
-    needs_visual_semantics = _VISUAL_QUESTION.search(question) is not None
-    needs_layout = not needs_visual_semantics and (
-        _LAYOUT_QUESTION.search(question) is not None or not state["screen"]["text"]
-    )
-    if needs_layout and "screen.elements" in context.registry.names():
+    if compare_recent_scene(question):
+        return _read_visual_summary(state, context)
+    locate = _LOCATE.search(question)
+    if locate:
+        matches = _matching_labels(question, context.observation.lines)
+        if len(matches) == 1:
+            # A label locates the control but cannot establish its colour.
+            visual = {}
+            if re.search(r"颜色|什么色|什么颜|colou?r", question, re.IGNORECASE):
+                visual = _read_visual_summary(state, context)
+                if "screen" in visual or visual["vision"].get("text"):
+                    return visual
+            line = matches[0]
+            label = _text(line["text"], limit=160)
+            box = tuple(round(value) for value in line["bbox"])
+            role = line.get("role") or "识别文字"
+            frame = context.observation.frame or {}
+            return {**visual, "layout": {
+                "status": "内容有限",
+                "text": f"窗口大小 {frame.get('width')}×{frame.get('height')}，"
+                        f"{role}「{label}」在窗口内的左上、右下坐标约为 {box}。",
+            }}
+    if (_LAYOUT_QUESTION.search(question) and not _VISUAL_QUESTION.search(question)
+            and "screen.elements" in context.registry.names()):
         layout = _read_layout(state, context)
         if layout["text"]:
             return {"layout": layout}
         return {"layout": layout, **_read_visual_summary(state, context)}
     return _read_visual_summary(state, context)
+
+
+def _matching_labels(question: str, lines: list[dict] | None) -> list[dict]:
+    matches = []
+    for line in lines or []:
+        label = _text(line.get("text"), limit=160)
+        if (label and label not in {"按钮", "控件", "图标"} and label.casefold() in question.casefold()
+                and line.get("confidence", 0) >= 0.7 and len(line.get("bbox", [])) == 4):
+            matches.append(line)
+    return matches
 
 
 def _read_layout(state: _DesktopState, context: _DesktopContext) -> _Evidence:
@@ -221,7 +296,7 @@ def _read_layout(state: _DesktopState, context: _DesktopContext) -> _Evidence:
     if screen_hwnd is not None and layout_hwnd != screen_hwnd:
         return _unavailable(None)
     layout = _with_capture({"status": "没有结果", "text": ""}, result)
-    if _capture_order(state["screen"], layout) < 0:
+    if _capture_order(state["screen"], layout) != 0:
         return _unavailable(None)
     elements = result.get("elements")
     if not isinstance(elements, list) or not elements:
@@ -232,7 +307,15 @@ def _read_layout(state: _DesktopState, context: _DesktopContext) -> _Evidence:
         if isinstance(bbox, list) and len(bbox) == 4 and all(
             type(value) in (int, float) and isfinite(value) for value in bbox
         ):
-            boxes.append("(" + ", ".join(str(round(value)) for value in bbox) + ")")
+            labels = []
+            for line in context.observation.lines or []:
+                x1, y1, x2, y2 = line["bbox"]
+                if (bbox[0] <= (x1 + x2) / 2 <= bbox[2]
+                        and bbox[1] <= (y1 + y2) / 2 <= bbox[3]
+                        and line["confidence"] >= 0.7):
+                    labels.append(_text(line["text"], limit=60))
+            box = "(" + ", ".join(str(round(value)) for value in bbox) + ")"
+            boxes.append(box + (f" 框内文字「{labels[0]}」" if len(labels) == 1 else ""))
     if boxes:
         width, height, count = (result.get(key) for key in ("width", "height", "element_count"))
         if type(width) is int and type(height) is int and width > 0 and height > 0:
@@ -249,6 +332,10 @@ def _read_layout(state: _DesktopState, context: _DesktopContext) -> _Evidence:
 def _read_visual_summary(state: _DesktopState, context: _DesktopContext) -> _DesktopState:
     result = context.read("vision.understand", {"question": state["utterance"]})
     if not isinstance(result, dict) or result.get("degraded"):
+        if isinstance(result, dict) and result.get("reason") == "frame_window_mismatch":
+            return {
+                "screen": _unavailable(result), "vision": _unavailable(result), "memory_hint": "",
+            }
         return {"vision": _unavailable(result)}
     screen_hwnd = state.get("screen_hwnd")
     vision_hwnd = _hwnd(result)
@@ -341,9 +428,11 @@ def _synthesize(state: _DesktopState, runtime: Runtime[_DesktopContext]) -> _Des
     if remaining <= 0:
         raise CloudError("desktop analysis exceeded the shared timeout")
     sources = _sources(state)
+    if context.live_only and compare_recent_scene(state["utterance"]) and not sources["视觉摘要"]["text"]:
+        return {"answer": "我没能取得可供比较的前后画面，没法确认刚才发生了什么。"}
     if (
         context.live_only and not state["screen"]["text"] and not sources["视觉摘要"]["text"]
-        and not (_LAYOUT_QUESTION.search(state["utterance"]) and state.get("layout", {}).get("text"))
+        and not state.get("layout", {}).get("text")
     ):
         window = context.read("window.info")
         if isinstance(window, dict) and not window.get("degraded"):
@@ -354,7 +443,7 @@ def _synthesize(state: _DesktopState, runtime: Runtime[_DesktopContext]) -> _Des
     if not any(source["text"] for source in sources.values()):
         return {"answer": _NO_EVIDENCE}
     messages = [
-        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "system", "content": _SYSTEM_PROMPT + context.instructions},
         {
             "role": "user",
             "content": json.dumps(
@@ -406,7 +495,17 @@ def run_desktop_workflow(
     live_only: bool = False,
 ) -> str:
     """Run or resume one desktop analysis, with a fresh attempt budget."""
-    context = _DesktopContext(client, registry, monotonic() + timeout_s, live_only=live_only)
+    deadline = monotonic() + timeout_s
+    catalog = getattr(registry, "skills", None)
+    skill = catalog.select(utterance) if catalog else None
+    if skill and skill.backend == "local":
+        skill = None
+    if skill:
+        catalog.warm(skill)
+    context = _DesktopContext(
+        client, registry, deadline, ScreenObservation(utterance, deadline), live_only=live_only,
+        instructions="\n" + skill.instructions if skill else "",
+    )
     initial_state = {"utterance": utterance}
     if thread_id is None and checkpoint_path is None:
         return _DESKTOP_GRAPH.invoke(initial_state, context=context)["answer"]

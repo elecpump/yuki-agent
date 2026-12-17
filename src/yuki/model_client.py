@@ -35,8 +35,11 @@ class _ModelClient:
         self._bus = bus
         self._model_name = model_name
         self._timeout_ms = timeout_ms
+        self.worker_warmup = False
 
     def warmup(self) -> None:
+        if self.worker_warmup:
+            return
         try:
             self._bus.request(
                 "models/operations/submit",
@@ -68,7 +71,10 @@ class _ModelClient:
 
 
 class VlmClient(_ModelClient):
-    def __init__(self, bus: RuntimeBusProtocol, *, timeout_ms: int = 15000) -> None:
+    def __init__(
+        self, bus: RuntimeBusProtocol, *, timeout_ms: int = 15000, max_msg_size: int = 10 * 1024**2,
+    ) -> None:
+        self.max_png_bytes = max(0, (max_msg_size - 65536) * 3 // 4)
         super().__init__(bus, model_name="vlm", timeout_ms=timeout_ms)
 
     def understand(self, image: Any, cache_key: str | None = None) -> dict:
@@ -83,10 +89,13 @@ class VlmClient(_ModelClient):
         image: Any,
         question: str,
         cache_key: str | None = None,
+        *,
+        deadline: float | None = None,
     ) -> dict:
         return self._understand(
             "model/vlm_understand_question",
             image,
+            deadline=deadline,
             cache_key=cache_key,
             question=question,
         )
@@ -97,15 +106,24 @@ class VlmClient(_ModelClient):
     def unload(self) -> None:
         RemoteModelRegistry(self._bus).submit_operation("unload", "vlm")
 
-    def _understand(self, service: str, image: Any, **extra: Any) -> dict:
+    def _understand(
+        self, service: str, image: Any, *, deadline: float | None = None, **extra: Any,
+    ) -> dict:
+        encoded = _image_png_b64(image)
+        now = time.monotonic()
+        timeout_ms = self._timeout_ms
+        if deadline is not None:
+            timeout_ms = min(timeout_ms, int((deadline - now) * 1000))
+            if timeout_ms <= 0:
+                return {"degraded": True, "reason": "inference_deadline_exceeded"}
         payload = {
-            "image_png_b64": _image_png_b64(image),
+            "image_png_b64": encoded,
             # The client and worker share the host's monotonic clock.
-            "deadline_monotonic_s": time.monotonic() + self._timeout_ms / 1000,
+            "deadline_monotonic_s": now + timeout_ms / 1000,
             **extra,
         }
         try:
-            result = self._bus.request(service, payload, timeout_ms=self._timeout_ms)
+            result = self._bus.request(service, payload, timeout_ms=timeout_ms)
             return dict(result.get("context") or {})
         except BusError:
             return {

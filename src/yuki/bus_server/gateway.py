@@ -472,7 +472,7 @@ class GatewayRuntime:
         }
 
     def public_config(self) -> dict:
-        data = self.config.model_dump()
+        data = self.config.model_dump(exclude={"extensions", "plugins"})
         if "bus" in data:
             data["bus"] = dict(data["bus"])
             data["bus"]["auth_token"] = "<redacted>" if data["bus"].get("auth_token") else ""
@@ -794,6 +794,19 @@ def create_gateway_app(
     def health() -> dict:
         return runtime.health_snapshot()
 
+    @app.get("/api/skills")
+    def list_skills() -> dict:
+        return runtime.request("skills/manage", {})
+
+    @app.put("/api/skills")
+    def update_skills(payload: dict) -> dict:
+        if "name" in payload and not isinstance(payload["name"], str):
+            raise HTTPException(status_code=400, detail="invalid skill")
+        result = runtime.request("skills/manage", payload)
+        if result.get("error"):
+            raise HTTPException(status_code=400, detail=result["error"])
+        return result
+
     @app.get("/api/local-model")
     def local_model_status() -> dict:
         return runtime.local_model_status()
@@ -929,6 +942,15 @@ class GatewayServer:
         self._server = uvicorn.Server(uvicorn_config)
         self._thread = threading.Thread(target=self._server.run, name="yuki-gateway")
         self._thread.start()
+        # Uvicorn sets started after binding the listener, not when the thread starts.
+        deadline = time.monotonic() + self.config.supervisor.startup_grace_s
+        while not self._server.started:
+            if not self._thread.is_alive():
+                raise RuntimeError("Gateway exited before binding its listener")
+            if time.monotonic() >= deadline:
+                self._server.should_exit = True
+                raise TimeoutError("Gateway did not start within startup_grace_s")
+            self._thread.join(timeout=0.01)
 
     def stop(self) -> None:
         if self._server is not None:

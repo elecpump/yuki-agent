@@ -1,4 +1,8 @@
+import threading
+
 from yuki.app.main import YukiApp
+from yuki.cognition.assembly import COGNITION_CHAT_SERVICE, CognitionAssembler
+from yuki.cognition.l2.chat import ChatReply
 from yuki.config import Config
 from yuki.health import HealthStatus
 from yuki.runtime_bus import LocalRuntimeBus
@@ -14,6 +18,60 @@ class FakeHub:
 
     def close(self):
         self.closed = True
+
+
+def test_chat_available_during_vad_warmup(tmp_path, monkeypatch):
+    gateway_started = threading.Event()
+    loading = threading.Event()
+    release = threading.Event()
+    screen_started = threading.Event()
+
+    class Gateway:
+        start = staticmethod(gateway_started.set)
+        stop = staticmethod(gateway_started.clear)
+
+    def load_vad(self):
+        assert gateway_started.is_set()
+        loading.set()
+        release.wait(5)
+        raise RuntimeError("offline")
+
+    prompts = []
+
+    class ChatClient:
+        def chat(self, messages, **kwargs):
+            prompts.append(messages[0]["content"])
+            return ChatReply("你好呀。")
+
+    monkeypatch.setattr(CognitionAssembler, "_build_cloud_client", lambda _: ChatClient())
+    monkeypatch.setattr("yuki.cognition.vad.FsmnVadBackend.load", load_vad)
+    config = Config(
+        gateway={"enabled": True},
+        extensions={"state_file": str(tmp_path / "skills.json")},
+        memory={"db_path": str(tmp_path / "memory.db")},
+        persona={"snapshots_path": str(tmp_path / "persona.json")},
+        soul={"path": str(tmp_path / "soul.json")},
+        cloud={"enabled": True},
+    )
+    app = YukiApp(config, hub=FakeHub(), remote_bus=FakeRemoteBus(), gateway=Gateway())
+    app.agents = [agent for agent in app.agents if agent.name == "cognition"]
+    app.startup.defer("ocr", screen_started.set)
+    try:
+        app.setup()
+        assert loading.wait(1)
+        assert app.startup.snapshot() == {"vad": "loading", "ocr": "queued"}
+        reply = app.local_bus.request(COGNITION_CHAT_SERVICE, {"text": "你好"})
+        assert reply["text"] == "你好呀。"
+        app.local_bus.request("skills/manage", {"name": "reading", "enabled": True})
+        app.local_bus.request(COGNITION_CHAT_SERVICE, {"text": "/reading 一段原文"})
+        assert "用一个具体例子" in prompts[-1]
+        assert not screen_started.is_set()
+        release.set()
+        assert screen_started.wait(1)
+        assert app.health.collect()["components"]["startup"]["detail"]["vad"] == "failed"
+    finally:
+        release.set()
+        app.close()
 
 
 class FakeRemoteBus:

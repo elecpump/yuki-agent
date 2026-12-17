@@ -321,3 +321,16 @@ def test_preflight_runs_registered_custom_check():
 
     assert result["ok"] is False
     assert result["models"]["model"]["checks"][0]["name"] == "custom"
+
+
+def test_lower_priority_warmup_cannot_evict_speech():
+    gpu = FakeGpuMonitor(free_mb=1024)
+    manager = ModelManager(gpu_monitor=gpu, vram_safety_margin_mb=0, vram_hysteresis_mb=0)
+    manager.register(ManagedModelSpec(name="tts", loader=object, priority=80, min_residency_s=0))
+    manager.load("tts")
+    manager.register(ManagedModelSpec(
+        name="vlm", loader=object, priority=30, estimated_vram_mb=9216,
+    ))
+    with pytest.raises(RuntimeError, match="insufficient_vram"):
+        manager.load("vlm")
+    assert manager.get_model_health("tts")["runtime_state"] == "ready"

@@ -208,7 +208,7 @@ def test_assembler_exposes_configured_screen_elements_using_latest_frame(tmp_pat
             return frame
 
     class FakeScreenElements:
-        def __init__(self, config):
+        def __init__(self, config, *, startup=None):
             assert config.model_path == model_path
 
         def extract(self, captured_frame):

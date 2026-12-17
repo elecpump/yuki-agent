@@ -29,6 +29,8 @@ class ContextSnapshot:
     topic_id: int | None = None
     companion_active: bool = False
     previous_web_query: str = ""
+    skill_prompt: str = ""
+    local_skill_only: bool = False
 
 
 class ContextProjector:

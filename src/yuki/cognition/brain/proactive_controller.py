@@ -59,6 +59,7 @@ class ProactiveController:
         activity_suppress_s: float = 30.0,
         dedup_min_interval_s: float = 30.0,
         silent_hold_s: float = 300.0,
+        quiet_scene: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._bus = bus
@@ -69,6 +70,7 @@ class ProactiveController:
         self._projector = projector
         self._soul_store = soul_store
         self._enabled = bool(enabled)
+        self._quiet_scene = quiet_scene
         self._tick_s = max(0.0, float(tick_s))
         self._activity_suppress_s = max(0.0, float(activity_suppress_s))
         self._dedup_min_interval_s = max(0.0, float(dedup_min_interval_s))
@@ -159,6 +161,8 @@ class ProactiveController:
             self._worker.start()
 
     def _passes_gates(self, situation: dict | None, now: float) -> bool:
+        if self._quiet_scene and self._quiet_scene():
+            return False
         self._prune_fingerprints(now)
         if not self._enabled or self._agent is None or now < self._disabled_until:
             return False
@@ -221,7 +225,7 @@ class ProactiveController:
             interrupted = self._pending_input_ts > started
         with self._lock:
             active = self._started
-        if interrupted or not active:
+        if interrupted or not active or (self._quiet_scene and self._quiet_scene()):
             self._cooldown.defer_without_signal(self._clock())
             self._trace(trigger, "silent", "interrupted", situation)
             return

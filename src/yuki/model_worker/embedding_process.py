@@ -5,8 +5,11 @@ from __future__ import annotations
 import multiprocessing as mp
 import os
 import threading
+from contextlib import nullcontext
 from multiprocessing.connection import Connection
 from typing import TYPE_CHECKING
+
+from yuki.startup import timed_stage
 
 if TYPE_CHECKING:
     from yuki.config import MemoryConfig
@@ -106,21 +109,25 @@ class EmbeddingProcess:
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         with self._lock:
-            pipe = self._connect()
-            try:
-                pipe.send(texts)
-                # Let an in-flight cold load finish even if the caller fell back to lexical.
-                # A hung child must not occupy this responder indefinitely.
-                if not pipe.poll(90):
-                    raise TimeoutError("embedding process unresponsive")
-                error, vectors = pipe.recv()
-                if error:
-                    raise RuntimeError(f"embedding failed: {error}")
-                return vectors
-            except Exception:
-                self._stop()
-                raise
+            cold = self.pid is None
+            with timed_stage("embedding.first_batch") if cold else nullcontext():
+                return self._request(texts)
 
+    def _request(self, texts: list[str]) -> list[list[float]]:
+        pipe = self._connect()
+        try:
+            pipe.send(texts)
+            # Let an in-flight cold load finish even if the caller fell back to lexical.
+            # A hung child must not occupy this responder indefinitely.
+            if not pipe.poll(90):
+                raise TimeoutError("embedding process unresponsive")
+            error, vectors = pipe.recv()
+            if error:
+                raise RuntimeError(f"embedding failed: {error}")
+            return vectors
+        except Exception:
+            self._stop()
+            raise
     def unload(self) -> None:
         with self._lock:
             self._stop()

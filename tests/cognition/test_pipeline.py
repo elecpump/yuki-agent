@@ -6,12 +6,11 @@ import time
 import numpy as np
 from PIL import Image
 
+from tests.fakes import FakeBus
 from yuki.cognition.pipeline import DeepRateLimiter, PerceptionPipeline, build_pipeline, scroll_band
 from yuki.cognition.speech_buffer import SpeechBuffer
 from yuki.cognition.vlm import VisualUnderstander
 from yuki.topics import Topics
-
-from tests.fakes import FakeBus
 
 
 def _png_b64(color: tuple[int, int, int] = (10, 20, 30)) -> str:
@@ -192,26 +191,17 @@ def test_pipeline_content_ready_publishes_situation_update():
     assert payload["cache_key"] == "https://x.com/a"
 
 
-def test_pipeline_content_ready_uses_latest_frame_not_payload_id():
+def test_pipeline_drops_content_ready_when_frame_was_replaced():
     bus = FakeBus()
-    frame_client = FakeFrameClient()
-    _make_pipeline(bus=bus, frame_client=frame_client, background_vlm_enabled=True)
-
-    bus.subscriptions[Topics.CONTENT_READY][0](
-        "event/perception/content_ready",
-        {
-            "app": "chrome",
-            "url": "https://x.com/a",
-            "title": "A",
-            "reason": "scroll_idle",
-            "frame_id": 42,
-        },
-    )
-
-    payload = _wait_for_situation_layer(bus, "deep")
-    assert frame_client.latest_requests > 0
-    assert payload["situation_id"] == "frame:1"
-    assert payload["frame_id"] == 1
+    pipeline = _make_pipeline(bus=bus, background_vlm_enabled=True)
+    try:
+        payload = {"frame_id": 42, "reason": "scroll_idle"}
+        pipeline._latest_observation = payload
+        pipeline._process_content_ready_fast(Topics.CONTENT_READY, payload)
+        pipeline._process_content_ready_deep(Topics.CONTENT_READY, payload)
+        assert not bus.published
+    finally:
+        pipeline.close()
 
 
 def test_pipeline_content_ready_uses_text_evidence_before_vlm():
@@ -221,7 +211,8 @@ def test_pipeline_content_ready_uses_text_evidence_before_vlm():
         "source": "dom",
         "text": "Document heading\n- first point\n- second point",
         "title": "Document title",
-        "url": "https://x.com/doc",
+        "url": "https://mp.weixin.qq.com/s/private-article",
+        "scroll_percent": 42,
         "confidence": 0.95,
         "degraded": False,
         "reason": "native_dom",
@@ -253,6 +244,10 @@ def test_pipeline_content_ready_uses_text_evidence_before_vlm():
     assert payload["confidence"] == 0.6
     assert payload["content_type"] == "text/dom"
     assert payload["reason"] == "text_dom"
+    assert payload["page_hint"] == "reading"
+    assert payload["scroll_percent"] == 42
+    assert payload["scroll_band"] == "25-50"
+    assert "private-article" not in str(payload)
     assert payload["key_points"] == ["- first point", "- second point"]
 
 
@@ -1120,3 +1115,53 @@ def test_pipeline_utterance_callback_does_not_block_on_slow_stt():
 
     stt.release.set()
     _wait_for_topic(bus, Topics.USER_UTTERANCE)
+
+
+def test_direct_question_cache_uses_content_and_focus_generation():
+    from yuki.model_client import VlmClient
+
+    bus = FakeBus()
+    calls = []
+    bus.respond("model/vlm_understand_question", lambda payload: calls.append(payload) or {})
+    frame_client = FakeFrameClient()
+    frame_client.latest.update(hwnd=7, png=base64.b64decode(_png_b64()))
+    pipeline = _make_pipeline(bus=bus, frame_client=frame_client, vlm=VlmClient(bus))
+    try:
+        pipeline.understand_screen_deep(question="图表是什么颜色？")
+        frame_client.latest.update(frame_id=2, ts=2.0)
+        pipeline.understand_screen_deep(question="图表是什么颜色？")
+        pipeline.on_focus_changed("", {"hwnd": 7, "content_ready_deferred": True})
+        pipeline.understand_screen_deep(question="图表是什么颜色？")
+        assert calls[0]["image_png_b64"] == _png_b64()
+        assert calls[0]["cache_key"] == calls[1]["cache_key"]
+        assert calls[1]["cache_key"] != calls[2]["cache_key"]
+    finally:
+        pipeline.close()
+
+
+def test_recent_comparison_uses_two_ordered_images_or_declines():
+    calls = []
+
+    class Vlm:
+        def understand_for_question(self, image, question, **kwargs):
+            calls.append((image, question))
+            return {"summary": "changed"}
+
+    frame_client = FakeFrameClient()
+    pipeline = _make_pipeline(vlm=Vlm(), frame_client=frame_client)
+    try:
+        question = "看看屏幕，刚才有什么变化？"
+        result = pipeline.understand_screen_deep(question=question)
+        assert result["reason"] == "no_previous_scene"
+        assert not calls
+        frame_client.latest.update(previous_png=_png_b64((255, 0, 0)), previous_age_s=3)
+        pipeline.understand_screen_deep(question=question)
+        pair, prompt = calls[0]
+        assert pair.size == (8, 4)
+        assert pair.getpixel((0, 0)) == (255, 0, 0)
+        assert pair.getpixel((4, 0)) == (10, 20, 30)
+        assert "3 秒前" in prompt
+        pipeline.understand_screen_deep(question="请放大右上角")
+        assert calls[1][0].size == (3, 3)
+    finally:
+        pipeline.close()
